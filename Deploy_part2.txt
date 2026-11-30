@@ -1,0 +1,3087 @@
+MODULE_SOURCES["Features/Economy/TechCatalog"] = [=[
+--[[
+	Features/Economy/TechCatalog
+
+	What each research does, derived from the game's own research catalogue
+	(ReplicatedStorage.Common.ResearchCommon.techs, T3) rather than from a hand-written list:
+	- a unit-level tech's description embeds ArmyCommon.GetTroopBaseStatsRTF(<troop name>) (for
+	  example "Tank Parts II" -> Tanks2), so the troop it unlocks is found by matching that exact text;
+	  completing it replaces every Model of the class with the new level (ground-combat.md §2);
+	- a boost tech is a key of ArmyCommon.upgrades, whose attribute names (TanksAttackBoost,
+	  InfantryDefenseBoost, ...) name the class and the stat;
+	- the remaining techs are classified from their description text: healing speed, factory limits
+	  and manpower. The rule that matched is kept as evidence; a tech no rule matches is "other".
+]]
+
+local TechCatalog = {}
+
+---@module Utility.Logger
+local Logger = require("Utility/Logger")
+
+---@module Utility.Tracer
+local Tracer = require("Utility/Tracer")
+
+---@module Game.GameModules
+local GameModules = require("Game/GameModules")
+
+-- Constants.
+-- Research priority tiers (DESIGN §7.4), most important first.
+local TIER_UNIT_LEVEL = 1
+local TIER_HEALING = 2
+local TIER_BOOST = 3
+local TIER_ECONOMY = 4
+local TIER_OTHER = 5
+-- Description fragments (T3 text of ResearchCommon descriptions) for the text-classified tiers.
+local HEALING_FRAGMENT = "healing speed"
+local ECONOMY_FRAGMENTS = { "factory limit", "manpower" }
+-- T3 TroopCommon.GetTroopClass: class = troop name without digits.
+local DIGITS_PATTERN = "%d"
+local CLASS_NAMES = { "AntiTank", "Infantry", "Tanks" }
+
+TechCatalog.TIERS = { unitLevel = TIER_UNIT_LEVEL, healing = TIER_HEALING, boost = TIER_BOOST, economy = TIER_ECONOMY, other = TIER_OTHER }
+
+-- State.
+TechCatalog.entries = nil
+
+---Build the catalogue from the game modules.
+---@return table techName -> { tier, class?, troopName?, stat?, required, evidence }
+function TechCatalog.build()
+	local ResearchCommon = GameModules.get("ResearchCommon")
+	local ArmyCommon = GameModules.get("ArmyCommon")
+
+	local statsTextByTroop = {}
+	for troopName in pairs(ArmyCommon.troopNameToInfo) do
+		statsTextByTroop[troopName] = ArmyCommon.GetTroopBaseStatsRTF(troopName)
+	end
+
+	local entries = {}
+	local counts = {}
+
+	for techName, tech in pairs(ResearchCommon.techs) do
+		local description = type(tech.description) == "string" and tech.description or ""
+		local entry = { tier = TIER_OTHER, required = tech.required or {}, evidence = "no rule matched" }
+
+		for troopName, statsText in pairs(statsTextByTroop) do
+			if statsText ~= "" and string.find(description, statsText, 1, true) then
+				entry.tier = TIER_UNIT_LEVEL
+				entry.troopName = troopName
+				entry.class = string.gsub(troopName, DIGITS_PATTERN, "")
+				entry.evidence = "description embeds GetTroopBaseStatsRTF(" .. troopName .. ")"
+			end
+		end
+
+		if entry.tier == TIER_OTHER and ArmyCommon.upgrades[techName] ~= nil then
+			for attributeName in pairs(ArmyCommon.upgrades[techName]) do
+				for _, className in ipairs(CLASS_NAMES) do
+					local statPart = string.match(attributeName, "^" .. className .. "(%a+)Boost$")
+
+					if statPart == "Attack" or statPart == "Defense" then
+						entry.tier = TIER_BOOST
+						entry.class = className
+						entry.stat = statPart
+						entry.evidence = "ArmyCommon.upgrades." .. attributeName
+					end
+				end
+			end
+		end
+
+		if entry.tier == TIER_OTHER then
+			local lowered = string.lower(description)
+
+			if string.find(lowered, HEALING_FRAGMENT, 1, true) then
+				entry.tier = TIER_HEALING
+				entry.evidence = "description mentions '" .. HEALING_FRAGMENT .. "'"
+			else
+				for _, fragment in ipairs(ECONOMY_FRAGMENTS) do
+					if entry.tier == TIER_OTHER and string.find(lowered, fragment, 1, true) then
+						entry.tier = TIER_ECONOMY
+						entry.evidence = "description mentions '" .. fragment .. "'"
+					end
+				end
+			end
+		end
+
+		entries[techName] = entry
+		counts[entry.tier] = (counts[entry.tier] or 0) + 1
+	end
+
+	TechCatalog.entries = entries
+
+	Logger.info("Features.Economy.TechCatalog", "built", { techs = counts })
+
+	return entries
+end
+
+Tracer.instrument("Features.Economy.TechCatalog", TechCatalog)
+
+-- Hot-path functions, installed after instrumentation: they run thousands of times per planning
+-- cycle (profiled in the first live run: 1.1 M trace records in 78 s). Failures still raise with a
+-- named message, which the traced caller logs with its traceback.
+
+---The catalogue entry of a tech (building the catalogue on first use).
+---@param techName string
+---@return table?
+function TechCatalog.entry(techName)
+	if TechCatalog.entries == nil then
+		TechCatalog.build()
+	end
+
+	return TechCatalog.entries[techName]
+end
+
+return TechCatalog
+
+
+]=]
+
+MODULE_SOURCES["Features/Front/AttackPlanner"] = [=[
+--[[
+	Features/Front/AttackPlanner
+
+	Attack tiers of the front plan (DESIGN §5.4). Every attack is launched as a stack whose stacked
+	ratio is >= 1 without a tie (Tactics.winningStack): the formula's own break-even, recorded as a
+	91-97 % win rate against 16-54 % below it (players.md §5.3).
+	- A1 relief: beat the enemy units that threaten one of our unsafe tiles (called from T1). An
+	  attacked attacker switches to Defending and stops its own attack (ground-combat.md §3.7).
+	- A0 enemy capitals: a unit entering an enemy's own capital annexes the whole country
+	  (24/24 recorded annexations). Empty capital: the earliest arrival walks in. Held capital: a
+	  winning stack attacks, and when the defender would retreat its free exits are occupied first so
+	  it dies and our attacker moves in by itself. Out of reach: units are staged on the capital's
+	  free neighbours until the staged stack would win. The puppet prompt is never answered
+	  (diplomacy is the user's; unanswered means annexation).
+	- A2 kills: defenders that die when beaten (dieOnNextRetreat, or no free own or friendly
+	  neighbour; flagged defenders that were attacked died 32/34 and 18/20), cut-off units, surround
+	  kills (occupy every exit before the defender breaks) and retreat chases (entering a retreating
+	  unit's destination first kills it, 19/19).
+	- A3 cuts and A4 captures: walk-ins into empty enemy tiles ranked by how many enemy units they
+	  cut off from supply, then cities; plain winning attacks whose attackers stay safe afterwards.
+	- Review: our running attacks stay together; one that no longer wins is recorded once
+	  (Army.HaltTroop does not stop an attack, so it runs to the 20 floor unless other tiers join it).
+]]
+
+local AttackPlanner = {}
+
+---@module Utility.Logger
+local Logger = require("Utility/Logger")
+
+---@module Utility.Tracer
+local Tracer = require("Utility/Tracer")
+
+---@module Game.MapGraph
+local MapGraph = require("Game/MapGraph")
+
+---@module Game.Ownership
+local Ownership = require("Game/Ownership")
+
+---@module Game.Arrows
+local Arrows = require("Game/Arrows")
+
+---@module Game.GameModules
+local GameModules = require("Game/GameModules")
+
+---@module Features.Combat.CombatModel
+local CombatModel = require("Features/Combat/CombatModel")
+
+---@module Features.Movement.Pathing
+local Pathing = require("Features/Movement/Pathing")
+
+---@module Features.Supply.SupplyModel
+local SupplyModel = require("Features/Supply/SupplyModel")
+
+---@module Features.Front.FrontAnalyzer
+local FrontAnalyzer = require("Features/Front/FrontAnalyzer")
+
+---@module Features.Front.Tactics
+local Tactics = require("Features/Front/Tactics")
+
+-- Constants.
+local TIER_RELIEF = "A1"
+local TIER_CAPITAL = "A0"
+local TIER_KILL = "A2"
+local TIER_CUT = "A3"
+local TIER_CAPTURE = "A4"
+local TIER_REVIEW = "AR"
+-- T1: a tile touching two of our tiles survives the loss of either; one touch is a single point of
+-- failure for its supply (supply rule, war-and-loop.md §3.13).
+local BROAD_FRONT_NEIGHBOURS = 2
+local NOT_TARGETABLE_STATES = { Retreating = true, Dead = true }
+-- T5: path[1] is the unit's own tile; the route it walks starts at the second entry.
+local FIRST_ROUTE_TILE = 2
+
+-- State.
+AttackPlanner.reportedLosing = {}
+
+---Our available unflagged units next to a tile that may attack a unit of the given owner from there.
+---@param world table
+---@param plan table
+---@param tileName string
+---@param targetOwner string
+---@return table
+local function strikers(world, plan, tileName, targetOwner)
+	local units = {}
+
+	for _, unit in ipairs(Tactics.availableNeighbours(world, plan, tileName)) do
+		if not unit.flagged and Tactics.mayAttackFromHot(world, unit.tile, targetOwner) then
+			table.insert(units, unit)
+		end
+	end
+
+	return units
+end
+
+---Assign the new attackers of a stack.
+---@param plan table
+---@param stack table from Tactics.winningStack
+---@param targetTile string
+---@param purpose string
+---@param tier string
+---@param reason string
+local function launch(plan, stack, targetTile, purpose, tier, reason)
+	for _, entry in ipairs(stack.attackers) do
+		plan:assign(entry.unit, { entry.unit.tile, targetTile }, purpose, tier, reason, {
+			ratio = stack.result.ratio,
+			breakSeconds = stack.result.breakSeconds,
+			stackSize = #stack.all,
+		})
+	end
+
+	for _, entry in ipairs(stack.all) do
+		if entry.existing and plan:isAvailable(entry.unit) then
+			plan:hold(entry.unit, purpose, tier, "already attacking in a winning stack")
+		end
+	end
+end
+
+---Cover every free exit of a defender with a walk-in that lands before the stack breaks it.
+---@param world table
+---@param plan table
+---@param defender table
+---@param stack table
+---@param purpose string
+---@param tier string
+---@return boolean covered, table facts
+local function surround(world, plan, defender, stack, purpose, tier)
+	local exits = FrontAnalyzer.exits(world, plan, defender)
+	local breakSeconds = stack.result.breakSeconds
+	local used = {}
+
+	for _, entry in ipairs(stack.all) do
+		used[entry.unit.id] = true
+	end
+
+	if #exits == 0 then
+		return true, { exits = 0 }
+	end
+
+	if breakSeconds == nil then
+		return false, { reason = "no break time" }
+	end
+
+	local ourMovement = world.paths.movement[world.me] or Ownership.movementCountries(world.me)
+	world.paths.movement[world.me] = ourMovement
+
+	local chosen = {}
+
+	for _, exitName in ipairs(exits) do
+		local owner = world.tileOwner[exitName]
+
+		if owner == nil or not ourMovement[owner] or not plan:isFreeDestination(exitName) then
+			return false, { reason = "exit not enterable", exit = exitName, owner = owner }
+		end
+
+		local best = nil
+		for _, unit in ipairs(Tactics.availableNeighbours(world, plan, exitName)) do
+			if not used[unit.id] and not unit.flagged then
+				local hop = Pathing.hopSeconds(world.paths, unit, unit.tile, exitName)
+				local placed = CombatModel.placedOn(unit, exitName)
+				local threat = CombatModel.threat(world.combat, world, exitName, placed)
+
+				if hop < breakSeconds and not threat.breaks and (best == nil or hop < best.hop) then
+					best = { unit = unit, hop = hop, threatRatio = threat.ratio }
+				end
+			end
+		end
+
+		if best == nil then
+			return false, { reason = "no unit reaches the exit before the break", exit = exitName, breakSeconds = breakSeconds }
+		end
+
+		used[best.unit.id] = true
+		table.insert(chosen, { exit = exitName, choice = best })
+	end
+
+	for _, item in ipairs(chosen) do
+		plan:assign(item.choice.unit, { item.choice.unit.tile, item.exit }, purpose, tier, "occupy the defender's exit so it dies when beaten", {
+			defenderTile = defender.tile,
+			hopSeconds = item.choice.hop,
+			breakSeconds = breakSeconds,
+			threatRatio = item.choice.threatRatio,
+		})
+	end
+
+	return true, { exits = #exits }
+end
+
+---A1: beat the units threatening one unsafe tile of ours.
+---@param world table
+---@param plan table
+---@param entry table unsafe entry from FrontAnalyzer
+---@return table { remainingThreat = engagement or nil, facts }
+function AttackPlanner.relieve(world, plan, entry)
+	local defender = entry.unit
+	local ordered = table.clone(entry.threat.attackers)
+
+	-- Units already attacking the tile first, then the heaviest hitters.
+	local damageByUnit = {}
+	for index, attackerEntry in ipairs(entry.threat.attackers) do
+		damageByUnit[attackerEntry.unit.id] = entry.threat.damages and entry.threat.damages[index] or 0
+	end
+
+	table.sort(ordered, function(first, second)
+		local firstAttacking = first.unit.state == "Attacking" and first.unit.targetTile == entry.tile
+		local secondAttacking = second.unit.state == "Attacking" and second.unit.targetTile == entry.tile
+
+		if firstAttacking ~= secondAttacking then
+			return firstAttacking
+		end
+
+		if damageByUnit[first.unit.id] ~= damageByUnit[second.unit.id] then
+			return damageByUnit[first.unit.id] > damageByUnit[second.unit.id]
+		end
+
+		return first.unit.id < second.unit.id
+	end)
+
+	local relieved = {}
+	local remainingThreat = nil
+	local facts = { attackers = #ordered, relieved = 0 }
+
+	for _, attackerEntry in ipairs(ordered) do
+		local enemy = attackerEntry.unit
+		local stack = Tactics.winningStack(world, plan, enemy.tile, strikers(world, plan, enemy.tile, enemy.owner))
+
+		if stack ~= nil then
+			launch(plan, stack, enemy.tile, "relief", TIER_RELIEF, "beat a unit threatening " .. entry.tile)
+			relieved[enemy.id] = true
+			facts.relieved += 1
+
+			local remaining = {}
+			for _, other in ipairs(entry.threat.attackers) do
+				if not relieved[other.unit.id] then
+					table.insert(remaining, other)
+				end
+			end
+
+			if #remaining == 0 then
+				remainingThreat = { ratio = 0, breaks = false }
+				break
+			end
+
+			remainingThreat = CombatModel.engage(world.combat, remaining, defender, entry.tile, "defender")
+
+			if not remainingThreat.breaks then
+				break
+			end
+		end
+	end
+
+	facts.remainingRatio = remainingThreat and remainingThreat.ratio or entry.threat.ratio
+
+	return { remainingThreat = remainingThreat, facts = facts }
+end
+
+---A0: take enemy capitals.
+---@param world table
+---@param plan table
+function AttackPlanner.capitals(world, plan)
+	local enemyNames = {}
+	for enemyName in pairs(world.enemies) do
+		table.insert(enemyNames, enemyName)
+	end
+
+	-- Server-AI countries first: they rarely react (15-16 %) and fall fastest (players.md §10.14).
+	table.sort(enemyNames, function(first, second)
+		local firstAI = Ownership.isAI(first)
+		local secondAI = Ownership.isAI(second)
+
+		if firstAI ~= secondAI then
+			return firstAI
+		end
+
+		return first < second
+	end)
+
+	for _, enemyName in ipairs(enemyNames) do
+		local capitalTile = world.enemyCapitals[enemyName]
+
+		if capitalTile ~= nil and world.tileOwner[capitalTile] == enemyName then
+			local occupant = world.unitsByTile[capitalTile]
+
+			if occupant == nil then
+				local incumbent = nil
+				for _, unit in ipairs(world.ourUnits) do
+					if unit.targetTile == capitalTile then
+						incumbent = unit
+					end
+				end
+
+				if incumbent ~= nil then
+					if plan:isAvailable(incumbent) then
+						plan:hold(incumbent, "capitalWalkIn", TIER_CAPITAL, "already entering the empty enemy capital")
+					end
+				else
+					local candidates = {}
+					for _, unit in ipairs(plan:availableUnits()) do
+						if not unit.flagged then
+							table.insert(candidates, unit)
+						end
+					end
+
+					local best, ranked = Tactics.earliestArrival(world, plan, candidates, capitalTile, nil)
+					plan:decide(TIER_CAPITAL, "walkIn:" .. enemyName, ranked, "earliest arrival at the empty enemy capital")
+
+					if best ~= nil then
+						plan:assign(best.unit, best.path, "capitalWalkIn", TIER_CAPITAL, enemyName .. "'s capital is empty: entering it annexes the country", { seconds = best.seconds, enemy = enemyName })
+					end
+				end
+			elseif world.enemies[occupant.owner] and not NOT_TARGETABLE_STATES[occupant.state] then
+				local stack, stackFacts = Tactics.winningStack(world, plan, capitalTile, strikers(world, plan, capitalTile, occupant.owner))
+
+				if stack ~= nil then
+					local dies = FrontAnalyzer.diesWhenBeaten(world, plan, occupant)
+					local surroundFacts = nil
+
+					if not dies then
+						local _, facts = surround(world, plan, occupant, stack, "capitalSurround", TIER_CAPITAL)
+						surroundFacts = facts
+					end
+
+					launch(plan, stack, capitalTile, "capitalStrike", TIER_CAPITAL, "beat the defender of " .. enemyName .. "'s capital")
+
+					local logStrike = Logger.info
+					if #stack.attackers == 0 then
+						-- The running strike re-evaluated with no new attacker: detail only.
+						logStrike = Logger.debug
+					end
+
+					logStrike("Features.Front.AttackPlanner", "capitalStrike", {
+						enemy = enemyName,
+						tile = capitalTile,
+						defender = occupant.troopName,
+						ratio = stack.result.ratio,
+						breakSeconds = stack.result.breakSeconds,
+						defenderDiesWhenBeaten = dies,
+						surround = surroundFacts,
+					})
+				else
+					AttackPlanner.approachCapital(world, plan, enemyName, capitalTile, occupant, stackFacts)
+				end
+			end
+		end
+	end
+end
+
+---Stage units on the free neighbours of a held enemy capital until the staged stack would win.
+---Staging is not a reaction, so it is planned on tick cycles only; units already walking to a
+---staging tile of this capital count at their destination, so each tick adds only what is missing.
+---One distance field (the client's path metric) from the staging tiles serves every candidate.
+---@param world table
+---@param plan table
+---@param enemyName string
+---@param capitalTile string
+---@param defender table
+---@param adjacentFacts table
+function AttackPlanner.approachCapital(world, plan, enemyName, capitalTile, defender, adjacentFacts)
+	local entries = Tactics.existingAttackers(world, capitalTile)
+	local inStack = {}
+
+	for _, entry in ipairs(entries) do
+		inStack[entry.unit.id] = true
+	end
+
+	for _, unit in ipairs(strikers(world, plan, capitalTile, defender.owner)) do
+		table.insert(entries, { unit = unit, fromTile = unit.tile, adjacent = true })
+		inStack[unit.id] = true
+	end
+
+	for unitId, commitment in pairs(plan.commitments) do
+		local unit = world.unitsById[unitId]
+
+		if unit ~= nil and not inStack[unitId] and commitment.purpose == "capitalApproach" and commitment.facts ~= nil and commitment.facts.capitalTile == capitalTile then
+			table.insert(entries, { unit = CombatModel.placedOn(unit, commitment.destination), fromTile = commitment.destination, committed = true })
+			inStack[unitId] = true
+		end
+	end
+
+	-- Combat cycles only keep an approach in progress together: units next to the capital wait for
+	-- the ones still walking there; new staging is planned on the next tick.
+	if world.cycleKind ~= "tick" then
+		local approachRunning = false
+		for _, entry in ipairs(entries) do
+			if entry.committed then
+				approachRunning = true
+			end
+		end
+
+		if approachRunning then
+			for _, entry in ipairs(entries) do
+				if entry.adjacent and plan:isAvailable(entry.unit) then
+					plan:hold(entry.unit, "capitalStack", TIER_CAPITAL, "waits for the staged units to strike together")
+				end
+			end
+		end
+
+		return
+	end
+
+	local result = nil
+	if #entries > 0 then
+		result = CombatModel.engage(world.combat, entries, defender, capitalTile, "attacker")
+	end
+
+	local ourMovement = world.paths.movement[world.me] or Ownership.movementCountries(world.me)
+	world.paths.movement[world.me] = ourMovement
+
+	local staging = {}
+	for _, neighbourName in ipairs(MapGraph.tiles[capitalTile].landNeighbours) do
+		local owner = world.tileOwner[neighbourName]
+
+		if owner ~= nil and ourMovement[owner] and plan:isFreeDestination(neighbourName) and world.unitsByTile[neighbourName] == nil then
+			table.insert(staging, neighbourName)
+		end
+	end
+
+	local planned = {}
+
+	if (result == nil or not result.breaks or result.tie) and #staging > 0 then
+		local field = Pathing.distanceField(staging, function(tileName)
+			local owner = world.tileOwner[tileName]
+			return owner ~= nil and ourMovement[owner] and world.unitsByTile[tileName] == nil and plan.locks[tileName] == nil and plan.claims[tileName] == nil
+		end)
+
+		local routes = {}
+		for _, unit in ipairs(plan:availableUnits()) do
+			if not unit.flagged and not inStack[unit.id] then
+				local firstStep = nil
+				local firstDistance = math.huge
+
+				for _, neighbourName in ipairs(MapGraph.tiles[unit.tile].landNeighbours) do
+					local neighbourDistance = field.distance[neighbourName]
+
+					if neighbourDistance ~= nil then
+						local total = neighbourDistance + MapGraph.edgeLength(unit.tile, neighbourName)
+						if total < firstDistance then
+							firstDistance = total
+							firstStep = neighbourName
+						end
+					end
+				end
+
+				if firstStep ~= nil then
+					local path = { unit.tile, firstStep }
+					local step = firstStep
+
+					while field.towardSource[step] ~= nil do
+						step = field.towardSource[step]
+						table.insert(path, step)
+					end
+
+					table.insert(routes, { unit = unit, path = path, studs = firstDistance })
+				end
+			end
+		end
+
+		table.sort(routes, function(first, second)
+			if first.studs ~= second.studs then
+				return first.studs < second.studs
+			end
+
+			return first.unit.id < second.unit.id
+		end)
+
+		-- A moving unit that is attacked stops and defends where it stands, so every tile of a route
+		-- (the staging tile included) must hold against the enemy units next to it (second live run:
+		-- single units sent 13-21 tiles deep into Russia). Checked closest first, only until the
+		-- staged stack wins.
+		local function routeIsSafe(route)
+			for index = FIRST_ROUTE_TILE, #route.path do
+				local tileName = route.path[index]
+				local threat = CombatModel.threat(world.combat, world, tileName, CombatModel.placedOn(route.unit, tileName))
+
+				if threat.breaks then
+					return false
+				end
+			end
+
+			return true
+		end
+
+		local taken = {}
+		for _, route in ipairs(routes) do
+			local stagingTile = route.path[#route.path]
+
+			if not taken[stagingTile] and #route.path <= Pathing.MAX_PATH_TILES and routeIsSafe(route) then
+				taken[stagingTile] = true
+				table.insert(planned, { unit = route.unit, path = route.path, staging = stagingTile, studs = route.studs })
+				table.insert(entries, { unit = CombatModel.placedOn(route.unit, stagingTile), fromTile = stagingTile })
+
+				result = CombatModel.engage(world.combat, entries, defender, capitalTile, "attacker")
+
+				if result.breaks and not result.tie then
+					break
+				end
+			end
+		end
+	end
+
+	if result ~= nil and result.breaks and not result.tie then
+		for _, item in ipairs(planned) do
+			plan:assign(item.unit, item.path, "capitalApproach", TIER_CAPITAL, "stage next to " .. enemyName .. "'s capital", {
+				capitalTile = capitalTile,
+				staging = item.staging,
+				studs = item.studs,
+				stagedRatio = result.ratio,
+			})
+		end
+
+		for _, entry in ipairs(entries) do
+			if entry.adjacent and plan:isAvailable(entry.unit) then
+				plan:hold(entry.unit, "capitalStack", TIER_CAPITAL, "waits for the staged units to strike together")
+			end
+		end
+	else
+		Logger.debug("Features.Front.AttackPlanner", "capitalOutOfReach", {
+			enemy = enemyName,
+			tile = capitalTile,
+			defender = defender.troopName,
+			adjacentFacts = adjacentFacts,
+			stagingTiles = #staging,
+			stackSize = #entries,
+			bestStagedRatio = result and result.ratio or 0,
+		})
+	end
+end
+
+---A2: kills.
+---@param world table
+---@param plan table
+function AttackPlanner.kills(world, plan)
+	local targets = {}
+
+	for _, enemy in ipairs(world.enemyUnits) do
+		if not NOT_TARGETABLE_STATES[enemy.state] then
+			local dies, why = FrontAnalyzer.diesWhenBeaten(world, plan, enemy)
+			local cut = enemy.noSupply and not SupplyModel.isSupplied(world, enemy.tile)
+
+			if dies or cut then
+				table.insert(targets, { enemy = enemy, dies = dies, why = why, cut = cut })
+			end
+		end
+	end
+
+	table.sort(targets, function(first, second)
+		if first.dies ~= second.dies then
+			return first.dies
+		end
+
+		if first.enemy.health ~= second.enemy.health then
+			return first.enemy.health < second.enemy.health
+		end
+
+		return first.enemy.id < second.enemy.id
+	end)
+
+	local targeted = {}
+
+	for _, target in ipairs(targets) do
+		local enemy = target.enemy
+		local stack = Tactics.winningStack(world, plan, enemy.tile, strikers(world, plan, enemy.tile, enemy.owner))
+
+		if stack ~= nil and #stack.attackers > 0 then
+			local purpose = "kill"
+			if not target.dies then
+				purpose = "cutOffAttack"
+			end
+
+			launch(plan, stack, enemy.tile, purpose, TIER_KILL, target.why)
+			targeted[enemy.id] = true
+		end
+	end
+
+	-- Surround kills: occupy every exit of a defender we can beat, before it breaks.
+	for _, enemy in ipairs(world.enemyUnits) do
+		if not targeted[enemy.id] and not NOT_TARGETABLE_STATES[enemy.state] and not enemy.flagged then
+			local strikeUnits = strikers(world, plan, enemy.tile, enemy.owner)
+
+			if #strikeUnits > 0 then
+				local stack = Tactics.winningStack(world, plan, enemy.tile, strikeUnits)
+
+				if stack ~= nil and #stack.attackers > 0 then
+					local exits = FrontAnalyzer.exits(world, plan, enemy)
+
+					if #exits > 0 then
+						local covered, facts = surround(world, plan, enemy, stack, "surround", TIER_KILL)
+
+						if covered then
+							launch(plan, stack, enemy.tile, "surroundKill", TIER_KILL, "exits occupied: the beaten defender dies")
+							targeted[enemy.id] = true
+
+							Logger.info("Features.Front.AttackPlanner", "surroundKill", {
+								tile = enemy.tile,
+								troop = enemy.troopName,
+								ratio = stack.result.ratio,
+								breakSeconds = stack.result.breakSeconds,
+								exits = facts.exits,
+							})
+						end
+					end
+				end
+			end
+		end
+	end
+
+	-- Chase: enter a retreating enemy's destination before it arrives.
+	local ourMovement = world.paths.movement[world.me] or Ownership.movementCountries(world.me)
+	world.paths.movement[world.me] = ourMovement
+
+	for _, enemy in ipairs(world.enemyUnits) do
+		if enemy.state == "Retreating" and enemy.targetTile ~= nil then
+			local landing = enemy.targetTile
+			local owner = world.tileOwner[landing]
+
+			if owner ~= nil and ourMovement[owner] and world.unitsByTile[landing] == nil and plan:isFreeDestination(landing) then
+				local endTime = Arrows.endTime("RetreatArrow", enemy.tile, landing)
+
+				if endTime ~= nil then
+					local remaining = endTime - world.serverTime
+					local candidates = {}
+
+					for _, unit in ipairs(plan:availableUnits()) do
+						if not unit.flagged then
+							table.insert(candidates, unit)
+						end
+					end
+
+					local best, ranked = Tactics.earliestArrival(world, plan, candidates, landing, remaining)
+
+					if best ~= nil and best.seconds < remaining then
+						plan:decide(TIER_KILL, "chase:" .. landing, ranked, "arrives before the retreating unit lands")
+						plan:assign(best.unit, best.path, "chase", TIER_KILL, "entering a retreat destination first kills the retreating unit", {
+							seconds = best.seconds,
+							retreatRemainingSeconds = remaining,
+							troop = enemy.troopName,
+						})
+					end
+				end
+			end
+		end
+	end
+end
+
+---Our land tiles next to a tile, counting tiles this plan's walk-ins will capture.
+---@param world table
+---@param plan table
+---@param tileName string
+---@return number
+local function ownNeighbourCount(world, plan, tileName)
+	local count = 0
+
+	for _, neighbourName in ipairs(MapGraph.tiles[tileName].landNeighbours) do
+		local claimant = plan.claims[neighbourName]
+		-- Claims come from this plan's moves and from moves of ours still walking (commitments).
+		local claimedByOurMove = claimant ~= nil and ((plan.byUnit[claimant] ~= nil and not plan.byUnit[claimant].isAttack) or plan.commitments[claimant] ~= nil)
+
+		if world.tileOwner[neighbourName] == world.me or claimedByOurMove then
+			count += 1
+		end
+	end
+
+	return count
+end
+
+---A3 and A4: walk-ins and plain attacks.
+---@param world table
+---@param plan table
+function AttackPlanner.captures(world, plan)
+	local walkIns = {}
+
+	for _, unit in ipairs(plan:availableUnits()) do
+		if not unit.flagged and unit.state ~= "Attacking" then
+			for _, neighbourName in ipairs(MapGraph.tiles[unit.tile].landNeighbours) do
+				if Tactics.isEnemyTile(world, neighbourName) and world.unitsByTile[neighbourName] == nil and plan:isFreeDestination(neighbourName) then
+					local owner = world.tileOwner[neighbourName]
+					local cut = SupplyModel.unitsCutByLosing(world, owner, neighbourName)
+
+					table.insert(walkIns, {
+						unit = unit,
+						tile = neighbourName,
+						cutUnits = #cut,
+						isCity = MapGraph.tiles[neighbourName].cityName ~= nil,
+					})
+				end
+			end
+		end
+	end
+
+	table.sort(walkIns, function(first, second)
+		if first.cutUnits ~= second.cutUnits then
+			return first.cutUnits > second.cutUnits
+		end
+
+		if first.isCity ~= second.isCity then
+			return first.isCity
+		end
+
+		if first.tile ~= second.tile then
+			return first.tile < second.tile
+		end
+
+		return first.unit.id < second.unit.id
+	end)
+
+	for _, candidate in ipairs(walkIns) do
+		local unit = candidate.unit
+
+		if plan:isAvailable(unit) and plan:isFreeDestination(candidate.tile) then
+			local placed = CombatModel.placedOn(unit, candidate.tile)
+			local threat = CombatModel.threat(world.combat, world, candidate.tile, placed)
+			local originExposed = #FrontAnalyzer.adjacentEnemyUnits(world, unit.tile) > 0
+
+			-- A captured tile keeps supply only through our land next to it; a tile touching one of
+			-- our tiles is cut off by a single enemy capture behind it (Germany run: 1-tile tentacles
+			-- up to 7 tiles deep were cut, fought at x0.6 and two units died). Advances therefore
+			-- broaden the front: the new tile must touch at least two of our tiles, unless it is a
+			-- supply source itself (an enemy port city becomes ours with its port).
+			local broad = ownNeighbourCount(world, plan, candidate.tile) >= BROAD_FRONT_NEIGHBOURS
+			local cityFolder = nil
+			local becomesSource = false
+
+			if candidate.isCity then
+				cityFolder = GameModules.get("MapData").tileNameToCity[candidate.tile]
+			end
+
+			if cityFolder ~= nil then
+				local ownerCountry = Ownership.country(world.tileOwner[candidate.tile])
+				local cities = ownerCountry and ownerCountry:FindFirstChild("Cities")
+				local folder = cities and cities:FindFirstChild(cityFolder.name)
+				becomesSource = folder ~= nil and folder:GetAttribute("isPort") == true
+			end
+
+			if not threat.breaks and not originExposed and (broad or becomesSource) then
+				local tier = TIER_CAPTURE
+				local purpose = "walkIn"
+				if candidate.cutUnits > 0 then
+					tier = TIER_CUT
+					purpose = "cutWalkIn"
+				end
+
+				plan:assign(unit, { unit.tile, candidate.tile }, purpose, tier, "capture an empty enemy tile", {
+					cutUnits = candidate.cutUnits,
+					isCity = candidate.isCity,
+					threatRatio = threat.ratio,
+				})
+			end
+		end
+	end
+
+	-- Plain attacks: winning stacks whose attackers stay safe afterwards.
+	local candidates = {}
+	for _, enemy in ipairs(world.enemyUnits) do
+		if not NOT_TARGETABLE_STATES[enemy.state] then
+			table.insert(candidates, enemy)
+		end
+	end
+
+	table.sort(candidates, function(first, second)
+		if first.health ~= second.health then
+			return first.health < second.health
+		end
+
+		return first.id < second.id
+	end)
+
+	for _, enemy in ipairs(candidates) do
+		local strikeUnits = strikers(world, plan, enemy.tile, enemy.owner)
+
+		if #strikeUnits > 0 then
+			local stack = Tactics.winningStack(world, plan, enemy.tile, strikeUnits)
+
+			if stack ~= nil and #stack.attackers > 0 then
+				local allSafe = true
+				local safetyFacts = {}
+
+				for index, entry in ipairs(stack.all) do
+					local healthAfter = stack.result.healthsAtBreak and stack.result.healthsAtBreak[index] or entry.unit.health
+					local safe, facts = Tactics.safeAfterFight(world, entry, healthAfter, enemy.tile)
+					table.insert(safetyFacts, facts)
+
+					if not safe then
+						allSafe = false
+					end
+				end
+
+				if allSafe then
+					launch(plan, stack, enemy.tile, "attack", TIER_CAPTURE, "winning attack; every attacker stays safe")
+				else
+					Logger.debug("Features.Front.AttackPlanner", "attackUnsafeAfter", { tile = enemy.tile, ratio = stack.result.ratio, safety = safetyFacts })
+				end
+			end
+		end
+	end
+end
+
+---True when our running attack keeps an enemy unit from breaking one of our units: the enemy is
+---Defending because we attack it (an attacked unit cannot start its own attack), and with it added
+---to the stack next to one of our tiles, that tile's defender would break while today it does not.
+---@param world table
+---@param enemy table
+---@return boolean, string?
+local function pinsAThreat(world, enemy)
+	for _, neighbourName in ipairs(MapGraph.tiles[enemy.tile].landNeighbours) do
+		local ours = world.unitsByTile[neighbourName]
+
+		if ours ~= nil and ours.owner == world.me then
+			local current = CombatModel.potentialAttackers(world, neighbourName, world.enemies)
+			local withEnemy = table.clone(current)
+			local alreadyIn = false
+
+			for _, entry in ipairs(current) do
+				if entry.unit.id == enemy.id then
+					alreadyIn = true
+				end
+			end
+
+			if not alreadyIn then
+				table.insert(withEnemy, { unit = enemy, fromTile = enemy.tile })
+
+				local before = #current > 0 and CombatModel.engage(world.combat, current, ours, neighbourName, "defender") or { breaks = false }
+				local after = CombatModel.engage(world.combat, withEnemy, ours, neighbourName, "defender")
+
+				if after.breaks and not before.breaks then
+					return true, neighbourName
+				end
+			end
+		end
+	end
+
+	return false, nil
+end
+
+---Review our running attacks that no tier of this plan kept: continue the ones that still win or
+---pin a threat, halt the rest (an attacker otherwise fights on to the 20 floor).
+---@param world table
+---@param plan table
+function AttackPlanner.reviewOngoing(world, plan)
+	local reviewed = {}
+
+	for _, unit in ipairs(world.ourUnits) do
+		if unit.state == "Attacking" and unit.targetTile ~= nil and plan:isUnassigned(unit) and not reviewed[unit.targetTile] then
+			local targetTile = unit.targetTile
+			reviewed[targetTile] = true
+
+			local defender = world.unitsByTile[targetTile]
+			local entries = Tactics.existingAttackers(world, targetTile)
+
+			if defender ~= nil and #entries > 0 then
+				local result = CombatModel.engage(world.combat, entries, defender, targetTile, "attacker")
+				local pinning, pinnedTile = pinsAThreat(world, defender)
+
+				-- Army.HaltTroop does not stop an attack (second live run: 50 halts, every attacker kept
+				-- attacking), so a losing attack runs on to the 20 floor; the other tiers may join it
+				-- (winningStack counts running attackers). The review keeps winning and pinning attacks
+				-- together and records the losing ones once per target.
+				local losing = not (result.breaks and not result.tie) and not pinning
+
+				for _, entry in ipairs(entries) do
+					if entry.unit.owner == world.me and plan:isUnassigned(entry.unit) then
+						if losing then
+							plan:hold(entry.unit, "attackLosing", TIER_REVIEW, "the running attack no longer wins; nothing in the game stops it")
+						elseif pinning then
+							plan:hold(entry.unit, "attackPin", TIER_REVIEW, "the attack keeps the enemy from breaking " .. tostring(pinnedTile))
+						else
+							plan:hold(entry.unit, "attackContinue", TIER_REVIEW, "the running attack still wins")
+						end
+					end
+				end
+
+				if losing and AttackPlanner.reportedLosing[targetTile] == nil then
+					AttackPlanner.reportedLosing[targetTile] = true
+					Logger.info("Features.Front.AttackPlanner", "attackLosing", { target = targetTile, ratio = result.ratio, attackers = #entries })
+				elseif not losing then
+					AttackPlanner.reportedLosing[targetTile] = nil
+				end
+			end
+		end
+	end
+end
+
+return Tracer.instrument("Features.Front.AttackPlanner", AttackPlanner)
+
+]=]
+
+MODULE_SOURCES["Features/Front/DefensePlanner"] = [=[
+--[[
+	Features/Front/DefensePlanner
+
+	Defence tiers of the front plan (DESIGN §5.3):
+	- T0 capital: the capital always holds our unit; a free safe neighbour is kept as its retreat lane
+	  (a beaten defender with no free own or friendly neighbour dies, 3/3 capital deaths were
+	  encircled capitals); while enemies are near, an unflagged reserve stands on another neighbour to
+	  re-enter (re-entry saved Budapest and Ankara); a flagged defender is rotated out while no enemy
+	  is next to the capital.
+	- T1 unsafe tiles, most severe consequence first: relief attacks that beat the threatening units,
+	  else a replacement whose threat on the tile does not break it and that wins the walk-in race,
+	  else the loss is accepted and logged with its reason.
+	- T2 lanes: every front defender keeps a free exit; a unit that took the last one steps away.
+	- T3 rotation: flagged units (dieOnNextRetreat) next to an enemy move to a safe, supplied tile and
+	  rest (healing needs Idle); flagged units out of reach are held so no tier uses them.
+	- T4 gaps and reserves: our empty tiles next to an enemy are covered by units that arrive before
+	  the enemy could walk in; every other free unit moves toward the tiles that need support.
+]]
+
+local DefensePlanner = {}
+
+---@module Utility.Logger
+local Logger = require("Utility/Logger")
+
+---@module Utility.Tracer
+local Tracer = require("Utility/Tracer")
+
+---@module Game.MapGraph
+local MapGraph = require("Game/MapGraph")
+
+---@module Features.Combat.CombatModel
+local CombatModel = require("Features/Combat/CombatModel")
+
+---@module Features.Movement.Pathing
+local Pathing = require("Features/Movement/Pathing")
+
+---@module Features.Supply.SupplyModel
+local SupplyModel = require("Features/Supply/SupplyModel")
+
+---@module Features.Front.FrontAnalyzer
+local FrontAnalyzer = require("Features/Front/FrontAnalyzer")
+
+---@module Features.Front.Tactics
+local Tactics = require("Features/Front/Tactics")
+
+---@module Features.Front.WorldView
+local WorldView = require("Features/Front/WorldView")
+
+-- Constants.
+local TIER_CAPITAL = "T0"
+local TIER_UNSAFE = "T1"
+local TIER_LANES = "T2"
+local TIER_ROTATION = "T3"
+local TIER_RESERVES = "T4"
+local STATES_THAT_CANNOT_MOVE = { Defending = true, Retreating = true, Dead = true }
+
+-- State.
+DefensePlanner.trappedReported = {}
+DefensePlanner.unguardedReported = false
+
+---True when any enemy unit stands next to the tile or next to one of its land neighbours.
+---@param world table
+---@param tileName string
+---@return boolean
+local function enemyNearZone(world, tileName)
+	if #FrontAnalyzer.adjacentEnemyUnits(world, tileName) > 0 then
+		return true
+	end
+
+	for _, neighbourName in ipairs(MapGraph.tiles[tileName].landNeighbours) do
+		if world.tileOwner[neighbourName] == world.me and #FrontAnalyzer.adjacentEnemyUnits(world, neighbourName) > 0 then
+			return true
+		end
+	end
+
+	return false
+end
+
+---A tile where one of our units can rest: ours, free, supplied, no enemy unit next to it.
+---@param world table
+---@param plan table
+---@param tileName string
+---@return boolean
+local function isRestTile(world, plan, tileName)
+	return world.tileOwner[tileName] == world.me
+		and plan:isFreeDestination(tileName)
+		and #FrontAnalyzer.adjacentEnemyUnits(world, tileName) == 0
+		and SupplyModel.isSupplied(world, tileName)
+end
+
+---T0: guard our capital.
+---@param world table
+---@param plan table
+function DefensePlanner.capital(world, plan)
+	local capitalTile = world.capitalTile
+
+	if capitalTile == nil then
+		Logger.error("Features.Front.DefensePlanner", "capitalUnknown", { reason = world.capitalReason })
+		return
+	end
+
+	local occupant = world.unitsByTile[capitalTile]
+	local zoneThreatened = enemyNearZone(world, capitalTile)
+
+	if occupant ~= nil then
+		DefensePlanner.unguardedReported = false
+	end
+
+	if occupant ~= nil and occupant.owner == world.me then
+		if occupant.flagged and not zoneThreatened and plan:isAvailable(occupant) then
+			-- Rotate a flagged defender out while nothing can attack the capital (DESIGN §5.3 T0).
+			local replacements = {}
+			for _, unit in ipairs(Tactics.availableNeighbours(world, plan, capitalTile)) do
+				if not unit.flagged and unit.id ~= occupant.id and unit.owner == world.me then
+					table.insert(replacements, unit)
+				end
+			end
+
+			local restPath = Tactics.nearestTile(world, plan, occupant, function(tileName)
+				return isRestTile(world, plan, tileName)
+			end, true)
+
+			if #replacements > 0 and restPath ~= nil then
+				local replacement = replacements[1]
+				plan:assign(occupant, restPath, "capitalRotateOut", TIER_CAPITAL, "flagged capital defender rests while no enemy is near", { health = occupant.health })
+				plan:assign(replacement, { replacement.tile, capitalTile }, "capitalRotateIn", TIER_CAPITAL, "unflagged neighbour takes the capital", { health = replacement.health, from = replacement.tile })
+			else
+				plan:hold(occupant, "capitalHold", TIER_CAPITAL, "flagged, but no replacement or rest tile")
+				Logger.warn("Features.Front.DefensePlanner", "flaggedCapitalDefender", { tile = capitalTile, replacements = #replacements, restPath = restPath ~= nil })
+			end
+		else
+			plan:hold(occupant, "capitalHold", TIER_CAPITAL, "the capital is never left empty")
+		end
+	elseif occupant == nil then
+		local incumbent = nil
+		for _, unit in ipairs(world.ourUnits) do
+			if unit.targetTile == capitalTile and plan.byUnit[unit.id] == nil then
+				incumbent = unit
+			end
+		end
+
+		if incumbent ~= nil then
+			plan:hold(incumbent, "capitalGuard", TIER_CAPITAL, "already entering the empty capital")
+		else
+			local best, ranked = Tactics.earliestArrival(world, plan, plan:availableUnits(), capitalTile, nil)
+			local purpose = "capitalGuard"
+
+			-- An empty capital falls to the first enemy that walks in, so when no free unit can reach it,
+			-- a unit under the user's manual order is taken (logged: it overrides the user).
+			if best == nil then
+				local userUnits = {}
+				for _, unit in ipairs(world.ourUnits) do
+					if plan.blockedUnits[unit.id] and plan.byUnit[unit.id] == nil and not STATES_THAT_CANNOT_MOVE[unit.state] then
+						table.insert(userUnits, unit)
+					end
+				end
+
+				best, ranked = Tactics.earliestArrival(world, plan, userUnits, capitalTile, nil)
+				purpose = "capitalGuardOverridesUser"
+			end
+
+			plan:decide(TIER_CAPITAL, purpose, ranked, "earliest arrival at our empty capital")
+
+			if best ~= nil then
+				DefensePlanner.unguardedReported = false
+				plan:assign(best.unit, best.path, purpose, TIER_CAPITAL, "our capital is empty", { seconds = best.seconds })
+
+				if purpose == "capitalGuardOverridesUser" then
+					Logger.warn("Features.Front.DefensePlanner", "capitalGuardOverridesUser", { unit = best.unit.id, tile = best.unit.tile, seconds = best.seconds })
+				end
+			elseif not DefensePlanner.unguardedReported then
+				-- Reported once per episode; the plan retries every cycle.
+				DefensePlanner.unguardedReported = true
+				Logger.error("Features.Front.DefensePlanner", "capitalUnguarded", { tile = capitalTile, reason = "no unit of ours can reach it" })
+			end
+		end
+	else
+		Logger.error("Features.Front.DefensePlanner", "capitalHeldByOther", { tile = capitalTile, owner = occupant.owner, troop = occupant.troopName })
+	end
+
+	-- Lane: one free neighbour, not next to an enemy, stays empty for a beaten defender.
+	local laneTile = nil
+	local capitalAsUnit = { owner = world.me, tile = capitalTile }
+
+	for _, exitName in ipairs(FrontAnalyzer.exits(world, plan, capitalAsUnit)) do
+		if laneTile == nil and plan.locks[exitName] == nil and #FrontAnalyzer.adjacentEnemyUnits(world, exitName) == 0 then
+			laneTile = exitName
+		end
+	end
+
+	if laneTile == nil then
+		for _, exitName in ipairs(FrontAnalyzer.exits(world, plan, capitalAsUnit)) do
+			if laneTile == nil and plan.locks[exitName] == nil then
+				laneTile = exitName
+			end
+		end
+	end
+
+	if laneTile ~= nil then
+		plan:lock(laneTile, "lane:" .. capitalTile)
+	elseif zoneThreatened then
+		-- Free one: move a neighbour that is not itself holding a front tile.
+		local cleared = false
+
+		for _, neighbourName in ipairs(MapGraph.tiles[capitalTile].landNeighbours) do
+			local unit = world.unitsByTile[neighbourName]
+
+			if not cleared and unit ~= nil and plan:isAvailable(unit) and #FrontAnalyzer.adjacentEnemyUnits(world, neighbourName) == 0 then
+				local path = Tactics.nearestTile(world, plan, unit, function(tileName)
+					return tileName ~= capitalTile and isRestTile(world, plan, tileName)
+				end, true)
+
+				if path ~= nil then
+					plan:assign(unit, path, "capitalLaneClear", TIER_CAPITAL, "the capital had no free neighbour", { from = neighbourName })
+					plan:lock(neighbourName, "lane:" .. capitalTile)
+					cleared = true
+				end
+			end
+		end
+
+		if not cleared then
+			Logger.warn("Features.Front.DefensePlanner", "capitalWithoutLane", { tile = capitalTile, reason = "every neighbour is enemy-held or held by a unit that cannot move" })
+		end
+	end
+
+	-- Reserve: an unflagged unit next to the capital while enemies are near.
+	if zoneThreatened then
+		local hasReserve = false
+
+		for _, neighbourName in ipairs(MapGraph.tiles[capitalTile].landNeighbours) do
+			local unit = world.unitsByTile[neighbourName]
+
+			if unit ~= nil and unit.owner == world.me and not unit.flagged and not STATES_THAT_CANNOT_MOVE[unit.state] then
+				hasReserve = true
+
+				if plan:isAvailable(unit) then
+					plan:hold(unit, "capitalReserve", TIER_CAPITAL, "re-enters the capital if its defender leaves")
+				end
+
+				break
+			end
+		end
+
+		if not hasReserve then
+			local bestPlacement = nil
+			local bestRanked = {}
+
+			for _, neighbourName in ipairs(MapGraph.tiles[capitalTile].landNeighbours) do
+				if world.tileOwner[neighbourName] == world.me and plan:isFreeDestination(neighbourName) then
+					local candidates = {}
+					for _, unit in ipairs(plan:availableUnits()) do
+						if not unit.flagged then
+							table.insert(candidates, unit)
+						end
+					end
+
+					local best, ranked = Tactics.earliestArrival(world, plan, candidates, neighbourName, bestPlacement and bestPlacement.seconds or nil)
+
+					if best ~= nil and (bestPlacement == nil or best.seconds < bestPlacement.seconds) then
+						bestPlacement = best
+						bestRanked = ranked
+					end
+				end
+			end
+
+			plan:decide(TIER_CAPITAL, "capitalReserve", bestRanked, "earliest unflagged arrival next to the capital")
+
+			if bestPlacement ~= nil then
+				plan:assign(bestPlacement.unit, bestPlacement.path, "capitalReserve", TIER_CAPITAL, "enemies near the capital and no reserve next to it", { seconds = bestPlacement.seconds })
+			end
+		end
+	end
+end
+
+---T1: unsafe tiles.
+---@param world table
+---@param plan table
+---@param analysis table
+---@param attackPlanner table Features/Front/AttackPlanner (relief attacks)
+function DefensePlanner.unsafe(world, plan, analysis, attackPlanner)
+	for _, entry in ipairs(analysis.unsafe) do
+		local defender = entry.unit
+		local tileName = entry.tile
+		local fixed = false
+
+		-- (b) Relief: beat the units that threaten the tile.
+		local relieved = attackPlanner.relieve(world, plan, entry)
+
+		if relieved.remainingThreat ~= nil and not relieved.remainingThreat.breaks then
+			fixed = true
+		end
+
+		-- (a) Replacement by a unit that holds the tile and wins the walk-in race.
+		if not fixed and plan:isAvailable(defender) then
+			local enemyEntry = FrontAnalyzer.enemyEntrySeconds(world, tileName)
+			local lanes = FrontAnalyzer.safeLanes(world, plan, defender)
+			local ranked = {}
+
+			if #lanes > 0 then
+				for _, candidate in ipairs(Tactics.availableNeighbours(world, plan, tileName)) do
+					if candidate.id ~= defender.id and candidate.owner == world.me and not candidate.flagged and world.tileOwner[candidate.tile] == world.me then
+						local placed = CombatModel.placedOn(candidate, tileName)
+						local threat = CombatModel.threat(world.combat, world, tileName, placed)
+						local hop = Pathing.hopSeconds(world.paths, candidate, candidate.tile, tileName)
+						local originExposed = #FrontAnalyzer.adjacentEnemyUnits(world, candidate.tile) > 0
+
+						local qualifies = not threat.breaks and (enemyEntry == nil or hop < enemyEntry) and not originExposed
+
+						table.insert(ranked, {
+							id = candidate.id,
+							score = threat.ratio,
+							facts = { troop = candidate.troopName, from = candidate.tile, threatRatio = threat.ratio, hopSeconds = hop, enemyEntrySeconds = enemyEntry, originExposed = originExposed, qualifies = qualifies },
+							unit = candidate,
+							qualifies = qualifies,
+						})
+					end
+				end
+			end
+
+			table.sort(ranked, function(first, second)
+				if first.qualifies ~= second.qualifies then
+					return first.qualifies
+				end
+
+				if first.score ~= second.score then
+					return first.score < second.score
+				end
+
+				return first.id < second.id
+			end)
+
+			plan:decide(TIER_UNSAFE, "replacement:" .. tileName, ranked, "lowest threat ratio among replacements that win the walk-in race")
+
+			local best = ranked[1]
+			if best ~= nil and best.qualifies then
+				plan:assign(defender, { tileName, lanes[1] }, "swapOut", TIER_UNSAFE, "a better defender takes the tile", { threatRatio = entry.threat.ratio, lane = lanes[1] })
+				plan:assign(best.unit, { best.unit.tile, tileName }, "swapIn", TIER_UNSAFE, "holds the tile against the adjacent stack", best.facts)
+				fixed = true
+			end
+		end
+
+		if not fixed then
+			local dies, why = FrontAnalyzer.diesWhenBeaten(world, plan, defender)
+
+			Logger.debug("Features.Front.DefensePlanner", "unsafeAccepted", {
+				tile = tileName,
+				troop = defender.troopName,
+				health = defender.health,
+				threatRatio = entry.threat.ratio,
+				breakSeconds = entry.threat.breakSeconds,
+				consequence = entry.consequence,
+				diesWhenBeaten = dies,
+				why = why,
+				relief = relieved.facts,
+			})
+		end
+	end
+end
+
+---T2: keep a free exit behind every front defender.
+---@param world table
+---@param plan table
+---@param analysis table
+function DefensePlanner.lanes(world, plan, analysis)
+	local contactTiles = {}
+	for tileName in pairs(analysis.contact) do
+		table.insert(contactTiles, tileName)
+	end
+	table.sort(contactTiles)
+
+	for _, tileName in ipairs(contactTiles) do
+		local defender = analysis.contact[tileName]
+		local exits = FrontAnalyzer.exits(world, plan, defender)
+
+		if #exits > 0 then
+			local chosen = nil
+			for _, exitName in ipairs(exits) do
+				if chosen == nil and #FrontAnalyzer.adjacentEnemyUnits(world, exitName) == 0 and plan.locks[exitName] == nil then
+					chosen = exitName
+				end
+			end
+
+			if chosen == nil then
+				chosen = exits[1]
+			end
+
+			plan:lock(chosen, "lane:" .. tileName)
+		else
+			local cleared = false
+
+			for _, neighbourName in ipairs(MapGraph.tiles[tileName].landNeighbours) do
+				local unit = world.unitsByTile[neighbourName]
+
+				if not cleared and unit ~= nil and plan:isAvailable(unit) and analysis.contact[neighbourName] == nil then
+					local path = Tactics.nearestTile(world, plan, unit, function(candidateTile)
+						return candidateTile ~= neighbourName and isRestTile(world, plan, candidateTile)
+					end, true)
+
+					if path ~= nil then
+						plan:assign(unit, path, "laneClear", TIER_LANES, "the front defender next to it had no free exit", { defenderTile = tileName, from = neighbourName })
+						plan:lock(neighbourName, "lane:" .. tileName)
+						cleared = true
+					end
+				end
+			end
+
+			if not cleared then
+				Logger.debug("Features.Front.DefensePlanner", "noLane", { tile = tileName, troop = defender.troopName })
+			end
+		end
+	end
+end
+
+---T3: rest flagged units, and bring cut-off units back to supplied land.
+---@param world table
+---@param plan table
+function DefensePlanner.rotation(world, plan)
+	-- A unit on our land that the supply pass cannot reach loses x noSupplyCombatCoef, x0.3 speed
+	-- and all healing at the second missed pass (user rule U1); it walks back to the nearest
+	-- supplied tile of ours before that happens.
+	for _, unit in ipairs(world.ourUnits) do
+		if not unit.flagged and plan:isAvailable(unit) and world.tileOwner[unit.tile] == world.me and not SupplyModel.isSupplied(world, unit.tile) then
+			local isSuppliedFree = function(tileName)
+				return world.tileOwner[tileName] == world.me and plan:isFreeDestination(tileName) and SupplyModel.isSupplied(world, tileName)
+			end
+
+			local path = Tactics.nearestTile(world, plan, unit, isSuppliedFree, true)
+			if path == nil then
+				path = Tactics.nearestTile(world, plan, unit, isSuppliedFree, false)
+			end
+
+			if path ~= nil then
+				plan:assign(unit, path, "resupply", TIER_ROTATION, "cut off from supply: back to supplied land", { health = unit.health, noSupply = unit.noSupply })
+			else
+				Logger.debug("Features.Front.DefensePlanner", "cutOffNoRoute", { unit = unit.id, tile = unit.tile })
+			end
+		end
+	end
+
+	for _, unit in ipairs(world.ourUnits) do
+		if unit.flagged and plan:isAvailable(unit) then
+			local exposure = #FrontAnalyzer.adjacentEnemyUnits(world, unit.tile)
+
+			if exposure > 0 then
+				local isRest = function(tileName)
+					return isRestTile(world, plan, tileName)
+				end
+
+				-- Staying next to an enemy means death at the first beating, so a risky route beats no
+				-- route (Germany run: two flagged units with no safe route were held and killed).
+				local path = Tactics.nearestTile(world, plan, unit, isRest, true)
+				local how = "safe route"
+
+				if path == nil then
+					path = Tactics.nearestTile(world, plan, unit, isRest, false)
+					how = "route past enemy units"
+				end
+
+				if path == nil then
+					local bestTile = nil
+					local bestExposure = exposure
+
+					for _, neighbourName in ipairs(MapGraph.tiles[unit.tile].landNeighbours) do
+						local owner = world.tileOwner[neighbourName]
+						local neighbourExposure = #FrontAnalyzer.adjacentEnemyUnits(world, neighbourName)
+
+						if owner ~= nil and WorldView.friendsOf(world, world.me)[owner] and plan:isFreeDestination(neighbourName) and neighbourExposure < bestExposure then
+							bestTile = neighbourName
+							bestExposure = neighbourExposure
+						end
+					end
+
+					if bestTile ~= nil then
+						path = { unit.tile, bestTile }
+						how = string.format("one tile to fewer enemy neighbours (%d -> %d)", exposure, bestExposure)
+					end
+				end
+
+				if path ~= nil then
+					plan:assign(unit, path, "rest", TIER_ROTATION, "flagged unit next to an enemy dies when beaten", { health = unit.health, how = how })
+				else
+					plan:hold(unit, "rest", TIER_ROTATION, "flagged, no safe tile reachable")
+
+					-- Once per unit and tile: the same trapped unit is re-planned every cycle.
+					if DefensePlanner.trappedReported[unit.id] ~= unit.tile then
+						DefensePlanner.trappedReported[unit.id] = unit.tile
+						Logger.warn("Features.Front.DefensePlanner", "flaggedTrapped", { unit = unit.id, tile = unit.tile, troop = unit.troopName, health = unit.health })
+					end
+				end
+			else
+				plan:hold(unit, "rest", TIER_ROTATION, "flagged: heals only while Idle")
+			end
+		end
+	end
+end
+
+---T4a: cover our empty tiles the enemy could walk into, with units that arrive first.
+---@param world table
+---@param plan table
+---@param analysis table
+function DefensePlanner.gaps(world, plan, analysis)
+	for _, gap in ipairs(analysis.gaps) do
+		if plan:isFreeDestination(gap.tile) then
+			local candidates = {}
+			for _, unit in ipairs(plan:availableUnits()) do
+				if not unit.flagged and analysis.contact[unit.tile] == nil then
+					table.insert(candidates, unit)
+				end
+			end
+
+			if #candidates == 0 then
+				break
+			end
+
+			local best, ranked = Tactics.earliestArrival(world, plan, candidates, gap.tile, gap.enemyEntrySeconds)
+
+			if best ~= nil then
+				local placed = CombatModel.placedOn(best.unit, gap.tile)
+				local threat = CombatModel.threat(world.combat, world, gap.tile, placed)
+
+				if not threat.breaks then
+					plan:decide(TIER_RESERVES, "coverGap:" .. gap.tile, ranked, "earliest arrival before the enemy could walk in")
+					plan:assign(best.unit, best.path, "coverGap", TIER_RESERVES, "our empty tile next to an enemy", {
+						seconds = best.seconds,
+						enemyEntrySeconds = gap.enemyEntrySeconds,
+						threatRatio = threat.ratio,
+						consequence = gap.consequence,
+					})
+				end
+			end
+		end
+	end
+end
+
+---T4b: stage every other free unit toward the tiles that need support (tick cycles only).
+---@param world table
+---@param plan table
+---@param analysis table
+function DefensePlanner.stage(world, plan, analysis)
+	-- Support tiles: free tiles of ours next to our threatened or contact tiles, else our border.
+	local supportTiles = {}
+	local seen = {}
+
+	local function addSupportAround(tileName)
+		for _, neighbourName in ipairs(MapGraph.tiles[tileName].landNeighbours) do
+			if not seen[neighbourName] and world.tileOwner[neighbourName] == world.me and plan:isFreeDestination(neighbourName) and #FrontAnalyzer.adjacentEnemyUnits(world, neighbourName) == 0 then
+				seen[neighbourName] = true
+				table.insert(supportTiles, neighbourName)
+			end
+		end
+	end
+
+	for _, entry in ipairs(analysis.unsafe) do
+		addSupportAround(entry.tile)
+	end
+
+	if #supportTiles == 0 then
+		local contactTiles = {}
+		for tileName in pairs(analysis.contact) do
+			table.insert(contactTiles, tileName)
+		end
+		table.sort(contactTiles)
+
+		for _, tileName in ipairs(contactTiles) do
+			addSupportAround(tileName)
+		end
+	end
+
+	if #supportTiles == 0 then
+		for tileName in pairs(world.ourTiles) do
+			if not seen[tileName] and plan:isFreeDestination(tileName) then
+				for _, neighbourName in ipairs(MapGraph.tiles[tileName].landNeighbours) do
+					if not seen[tileName] and Tactics.isEnemyTile(world, neighbourName) then
+						seen[tileName] = true
+						table.insert(supportTiles, tileName)
+					end
+				end
+			end
+		end
+		table.sort(supportTiles)
+	end
+
+	if #supportTiles == 0 then
+		return
+	end
+
+	local assigned = 0
+	local rounds = 0
+
+	-- Rounds: one distance field per round; every mover follows it to its nearest support tile, the
+	-- closest mover per tile wins it, and the losers try again next round with the tiles left.
+	while #supportTiles > 0 do
+		-- A unit already next to a contact tile is in a support position; moving it between two such
+		-- tiles gains nothing (second live run: one unit bounced between 6445 and 6493 eight times).
+		local movers = {}
+		for _, unit in ipairs(plan:availableUnits()) do
+			if not unit.flagged and analysis.contact[unit.tile] == nil and unit.state == "Idle" then
+				-- On the front edge (next to a contact tile or to enemy land) a unit is where the front
+				-- needs it; staging it back undoes the advance that put it there (Germany run: one unit
+				-- alternated between walk-ins and staging moves 11 times).
+				local inPosition = false
+				for _, neighbourName in ipairs(MapGraph.tiles[unit.tile].landNeighbours) do
+					if analysis.contact[neighbourName] ~= nil or Tactics.isEnemyTile(world, neighbourName) then
+						inPosition = true
+					end
+				end
+
+				if not inPosition then
+					table.insert(movers, unit)
+				end
+			end
+		end
+
+		if #movers == 0 then
+			break
+		end
+
+		rounds += 1
+
+		local field = Pathing.distanceField(supportTiles, function(tileName)
+			return world.tileOwner[tileName] == world.me and world.unitsByTile[tileName] == nil and plan.locks[tileName] == nil and plan.claims[tileName] == nil
+		end)
+
+		local routes = {}
+
+		for _, unit in ipairs(movers) do
+			local firstStep = nil
+			local firstDistance = math.huge
+
+			for _, neighbourName in ipairs(MapGraph.tiles[unit.tile].landNeighbours) do
+				local neighbourDistance = field.distance[neighbourName]
+
+				if neighbourDistance ~= nil then
+					local total = neighbourDistance + MapGraph.edgeLength(unit.tile, neighbourName)
+					if total < firstDistance then
+						firstDistance = total
+						firstStep = neighbourName
+					end
+				end
+			end
+
+			if firstStep ~= nil then
+				local path = { unit.tile, firstStep }
+				local step = firstStep
+
+				while field.towardSource[step] ~= nil do
+					step = field.towardSource[step]
+					table.insert(path, step)
+				end
+
+				path = Tactics.truncatePath(path)
+				table.insert(routes, { unit = unit, path = path, destination = path[#path], studs = firstDistance })
+			end
+		end
+
+		table.sort(routes, function(first, second)
+			if first.studs ~= second.studs then
+				return first.studs < second.studs
+			end
+
+			return first.unit.id < second.unit.id
+		end)
+
+		local takenThisRound = {}
+		local assignedThisRound = 0
+
+		for _, route in ipairs(routes) do
+			if not takenThisRound[route.destination] then
+				takenThisRound[route.destination] = true
+				plan:assign(route.unit, route.path, "reserve", TIER_RESERVES, "free unit moves to support the front", { destination = route.destination, studs = route.studs })
+				assigned += 1
+				assignedThisRound += 1
+			end
+		end
+
+		if assignedThisRound == 0 then
+			break
+		end
+
+		local remaining = {}
+		for _, tileName in ipairs(supportTiles) do
+			if not takenThisRound[tileName] then
+				table.insert(remaining, tileName)
+			end
+		end
+		supportTiles = remaining
+	end
+
+	Logger.debug("Features.Front.DefensePlanner", "reservesStaged", { assigned = assigned, rounds = rounds, supportTilesLeft = #supportTiles })
+end
+
+return Tracer.instrument("Features.Front.DefensePlanner", DefensePlanner)
+
+]=]
+
+MODULE_SOURCES["Features/Front/FrontAnalyzer"] = [=[
+--[[
+	Features/Front/FrontAnalyzer
+
+	Reads the front for one cycle (DESIGN §5.1-5.2):
+	- contact tiles: our occupied tiles with an enemy unit next to them;
+	- threat on each contact tile: the worst stack of adjacent enemy units against its defender
+	  (CombatModel.threat, pessimistic by construction); a threat that breaks the defender makes the
+	  tile unsafe;
+	- gaps: our empty tiles next to an enemy unit, with the soonest an enemy could walk in;
+	- consequence of losing a tile, as a lexicographic class: our capital, a capital neighbour, a city,
+	  a tile whose loss cuts our units off from supply, any other tile.
+	Exits and lanes (free neighbour tiles a beaten unit can retreat onto) are computed here for both
+	sides, because they decide whether a beaten defender retreats or dies (user rule U2).
+]]
+
+local FrontAnalyzer = {}
+
+---@module Utility.Logger
+local Logger = require("Utility/Logger")
+
+---@module Utility.Tracer
+local Tracer = require("Utility/Tracer")
+
+---@module Game.MapGraph
+local MapGraph = require("Game/MapGraph")
+
+---@module Features.Combat.CombatModel
+local CombatModel = require("Features/Combat/CombatModel")
+
+---@module Features.Movement.Pathing
+local Pathing = require("Features/Movement/Pathing")
+
+---@module Features.Supply.SupplyModel
+local SupplyModel = require("Features/Supply/SupplyModel")
+
+---@module Features.Front.WorldView
+local WorldView = require("Features/Front/WorldView")
+
+-- Constants.
+-- Lexicographic consequence classes (DESIGN §5.3 tier 1 order), most severe first.
+local CONSEQUENCE_CAPITAL = 0
+local CONSEQUENCE_CAPITAL_NEIGHBOUR = 1
+local CONSEQUENCE_CITY = 2
+local CONSEQUENCE_SUPPLY = 3
+local CONSEQUENCE_OTHER = 4
+local STATES_THAT_CANNOT_MOVE = { Defending = true, Retreating = true, Dead = true }
+-- Log only: how many of the most urgent gaps the analysis record lists in full.
+local LOGGED_GAPS = 3
+
+FrontAnalyzer.CONSEQUENCE = {
+	capital = CONSEQUENCE_CAPITAL,
+	capitalNeighbour = CONSEQUENCE_CAPITAL_NEIGHBOUR,
+	city = CONSEQUENCE_CITY,
+	supply = CONSEQUENCE_SUPPLY,
+	other = CONSEQUENCE_OTHER,
+}
+
+---Consequence class of losing one of our tiles.
+---@param world table
+---@param tileName string
+---@return number, table? units cut when the class is supply
+local function consequenceOf(world, tileName)
+	if tileName == world.capitalTile then
+		return CONSEQUENCE_CAPITAL, nil
+	end
+
+	if world.capitalTile ~= nil then
+		for _, neighbourName in ipairs(MapGraph.tiles[world.capitalTile].landNeighbours) do
+			if neighbourName == tileName then
+				return CONSEQUENCE_CAPITAL_NEIGHBOUR, nil
+			end
+		end
+	end
+
+	if MapGraph.tiles[tileName].cityName ~= nil then
+		return CONSEQUENCE_CITY, nil
+	end
+
+	local cut = SupplyModel.unitsCutByLosing(world, world.me, tileName)
+	if #cut > 0 then
+		return CONSEQUENCE_SUPPLY, cut
+	end
+
+	return CONSEQUENCE_OTHER, nil
+end
+
+---Analyse the front.
+---@param world table
+---@param plan table
+---@return table
+function FrontAnalyzer.analyze(world, plan)
+	local analysis = {
+		contact = {},
+		threats = {},
+		unsafe = {},
+		gaps = {},
+		consequence = {},
+	}
+
+	for _, unit in ipairs(world.ourUnits) do
+		local adjacentEnemies = FrontAnalyzer.adjacentEnemyUnits(world, unit.tile)
+
+		if #adjacentEnemies > 0 then
+			analysis.contact[unit.tile] = unit
+
+			local threat = CombatModel.threat(world.combat, world, unit.tile, unit)
+			analysis.threats[unit.tile] = threat
+
+			if threat.breaks then
+				local consequence, cutUnits = consequenceOf(world, unit.tile)
+				analysis.consequence[unit.tile] = consequence
+
+				table.insert(analysis.unsafe, {
+					tile = unit.tile,
+					unit = unit,
+					threat = threat,
+					consequence = consequence,
+					cutUnits = cutUnits and #cutUnits or 0,
+					flagged = unit.flagged,
+				})
+			end
+		end
+	end
+
+	-- Most severe consequence first, then the strongest threat, then the tile name for a stable order.
+	table.sort(analysis.unsafe, function(first, second)
+		if first.consequence ~= second.consequence then
+			return first.consequence < second.consequence
+		end
+
+		if first.threat.ratio ~= second.threat.ratio then
+			return first.threat.ratio > second.threat.ratio
+		end
+
+		return first.tile < second.tile
+	end)
+
+	for tileName in pairs(world.ourTiles) do
+		if world.unitsByTile[tileName] == nil then
+			local entrySeconds, entrant = FrontAnalyzer.enemyEntrySeconds(world, tileName)
+
+			if entrySeconds ~= nil then
+				local consequence = consequenceOf(world, tileName)
+
+				table.insert(analysis.gaps, {
+					tile = tileName,
+					enemyEntrySeconds = entrySeconds,
+					enemyUnitId = entrant.id,
+					consequence = consequence,
+				})
+			end
+		end
+	end
+
+	table.sort(analysis.gaps, function(first, second)
+		if first.consequence ~= second.consequence then
+			return first.consequence < second.consequence
+		end
+
+		if first.enemyEntrySeconds ~= second.enemyEntrySeconds then
+			return first.enemyEntrySeconds < second.enemyEntrySeconds
+		end
+
+		return first.tile < second.tile
+	end)
+
+	local unsafeSummary = {}
+	for _, entry in ipairs(analysis.unsafe) do
+		table.insert(unsafeSummary, {
+			tile = entry.tile,
+			troop = entry.unit.troopName,
+			health = entry.unit.health,
+			flagged = entry.flagged,
+			ratio = entry.threat.ratio,
+			breakSeconds = entry.threat.breakSeconds,
+			attackers = #entry.threat.attackers,
+			consequence = entry.consequence,
+		})
+	end
+
+	local contactCount = 0
+	for _ in pairs(analysis.contact) do
+		contactCount += 1
+	end
+
+	Logger.debug("Features.Front.FrontAnalyzer", "analysis", {
+		contactTiles = contactCount,
+		unsafe = unsafeSummary,
+		gaps = #analysis.gaps,
+		firstGaps = { table.unpack(analysis.gaps, 1, math.min(LOGGED_GAPS, #analysis.gaps)) },
+	})
+
+	return analysis
+end
+
+Tracer.instrument("Features.Front.FrontAnalyzer", FrontAnalyzer)
+
+-- Hot-path helpers, installed after instrumentation.
+
+---Enemy units on land tiles next to a tile.
+---@param world table
+---@param tileName string
+---@return table array of snapshots
+function FrontAnalyzer.adjacentEnemyUnits(world, tileName)
+	local found = {}
+
+	for _, neighbourName in ipairs(MapGraph.tiles[tileName].landNeighbours) do
+		local unit = world.unitsByTile[neighbourName]
+
+		if unit ~= nil and world.enemies[unit.owner] then
+			table.insert(found, unit)
+		end
+	end
+
+	return found
+end
+
+---Soonest an adjacent enemy unit able to move could enter a tile (one hop), and that unit.
+---@param world table
+---@param tileName string
+---@return number?, table?
+function FrontAnalyzer.enemyEntrySeconds(world, tileName)
+	local best = nil
+	local bestUnit = nil
+
+	for _, neighbourName in ipairs(MapGraph.tiles[tileName].landNeighbours) do
+		local unit = world.unitsByTile[neighbourName]
+
+		if unit ~= nil and world.enemies[unit.owner] and not STATES_THAT_CANNOT_MOVE[unit.state] then
+			local seconds = Pathing.hopSeconds(world.paths, unit, neighbourName, tileName)
+
+			if best == nil or seconds < best then
+				best = seconds
+				bestUnit = unit
+			end
+		end
+	end
+
+	return best, bestUnit
+end
+
+---Free exits of a unit: neighbour land tiles owned by its country or a friend of it, holding no
+---live unit and not claimed by our plan. A beaten defender without an exit dies (user rule U2;
+---war-and-loop.md §3.14: 0 unflagged defenders with a free exit died).
+---@param world table
+---@param plan table?
+---@param unit table
+---@return table array of tile names
+function FrontAnalyzer.exits(world, plan, unit)
+	local friends = WorldView.friendsOf(world, unit.owner)
+	local exits = {}
+
+	for _, neighbourName in ipairs(MapGraph.tiles[unit.tile].landNeighbours) do
+		local owner = world.tileOwner[neighbourName]
+
+		local free = world.unitsByTile[neighbourName] == nil or (plan ~= nil and plan.vacating[neighbourName] == true and unit.owner == world.me)
+
+		if owner ~= nil and friends[owner] and free then
+			local claimed = plan ~= nil and (plan.claims[neighbourName] ~= nil)
+
+			if not claimed then
+				table.insert(exits, neighbourName)
+			end
+		end
+	end
+
+	return exits
+end
+
+---Safe lanes of one of our units: exits that no enemy unit is next to.
+---@param world table
+---@param plan table
+---@param unit table
+---@return table array of tile names
+function FrontAnalyzer.safeLanes(world, plan, unit)
+	local lanes = {}
+
+	for _, exitName in ipairs(FrontAnalyzer.exits(world, plan, unit)) do
+		if plan.locks[exitName] == nil or plan.locks[exitName] == "lane:" .. unit.tile then
+			if #FrontAnalyzer.adjacentEnemyUnits(world, exitName) == 0 then
+				table.insert(lanes, exitName)
+			end
+		end
+	end
+
+	return lanes
+end
+
+---True when a beaten defender would die instead of retreating: flagged, or no exit.
+---@param world table
+---@param plan table?
+---@param unit table
+---@return boolean, string
+function FrontAnalyzer.diesWhenBeaten(world, plan, unit)
+	if unit.flagged or unit.liveFlag then
+		return true, "carries dieOnNextRetreat"
+	end
+
+	if #FrontAnalyzer.exits(world, plan, unit) == 0 then
+		return true, "no free own or friendly neighbour"
+	end
+
+	return false, "has a free exit"
+end
+
+return FrontAnalyzer
+
+]=]
+
+MODULE_SOURCES["Features/Front/FrontPlanner"] = [=[
+--[[
+	Features/Front/FrontPlanner
+
+	Runs the front tiers in their fixed order (DESIGN §5). Each tier only uses the units and tiles
+	earlier tiers left free, so the order is the policy:
+	  retreat locks -> T0 capital -> T1 unsafe tiles (A1 relief inside) -> T2 lanes -> T3 rotation
+	  -> A0 enemy capitals -> A2 kills -> A3/A4 cuts and captures -> review of running attacks
+	  -> T4a gaps -> T4b reserve staging (tick cycles only).
+	Each tier is profiled; the plan summary is logged at the end of the cycle.
+]]
+
+local FrontPlanner = {}
+
+---@module Utility.Logger
+local Logger = require("Utility/Logger")
+
+---@module Utility.Tracer
+local Tracer = require("Utility/Tracer")
+
+---@module Utility.Profiler
+local Profiler = require("Utility/Profiler")
+
+---@module Features.Core.Settings
+local Settings = require("Features/Core/Settings")
+
+---@module Features.Front.Plan
+local Plan = require("Features/Front/Plan")
+
+---@module Features.Front.FrontAnalyzer
+local FrontAnalyzer = require("Features/Front/FrontAnalyzer")
+
+---@module Features.Front.RetreatManager
+local RetreatManager = require("Features/Front/RetreatManager")
+
+---@module Features.Front.DefensePlanner
+local DefensePlanner = require("Features/Front/DefensePlanner")
+
+---@module Features.Front.AttackPlanner
+local AttackPlanner = require("Features/Front/AttackPlanner")
+
+---@module Features.Supply.SupplyModel
+local SupplyModel = require("Features/Supply/SupplyModel")
+
+---Lock our spawn tile: new units appear on Army.priorityCity only while its tile is free
+---(ground-commands.md §3.6), so no tier may park a unit there.
+---@param world table
+---@param plan table
+local function lockSpawnTile(world, plan)
+	local army = world.meInstance:FindFirstChild("Army")
+	local cityName = army and army:GetAttribute("priorityCity")
+
+	if type(cityName) ~= "string" or cityName == "" then
+		return
+	end
+
+	local cities = world.meInstance:FindFirstChild("Cities")
+	local cityFolder = cities and cities:FindFirstChild(cityName)
+	local tileName = cityFolder and cityFolder:GetAttribute("tileName")
+
+	if type(tileName) == "string" then
+		plan:lock(tileName, "spawn:" .. cityName)
+	end
+end
+
+---Plan the front for one cycle. A combat cycle (an instant reaction) skips reserve staging, the
+---only tier that is not a reaction to the event; a tick cycle runs every tier.
+---@param world table
+---@param blockedUnits table set of unit ids the plan must not touch
+---@param commitments table unit id -> order of ours in progress (OrderExecutor.commitments)
+---@param kind string "tick" | "combat"
+---@return table plan, table analysis
+function FrontPlanner.plan(world, blockedUnits, commitments, kind)
+	local plan = Plan.new(world, blockedUnits, commitments)
+	local analysis = Profiler.run("Front_Analyze", FrontAnalyzer.analyze, world, plan)
+
+	lockSpawnTile(world, plan)
+
+	plan:beginTier("T0")
+	Profiler.run("Front_RetreatLocks", RetreatManager.protect, world, plan, analysis)
+	Profiler.run("Front_T0_Capital", DefensePlanner.capital, world, plan)
+
+	plan:beginTier("T1")
+	Profiler.run("Front_T1_Unsafe", DefensePlanner.unsafe, world, plan, analysis, AttackPlanner)
+
+	plan:beginTier("T2")
+	Profiler.run("Front_T2_Lanes", DefensePlanner.lanes, world, plan, analysis)
+
+	plan:beginTier("T3")
+	Profiler.run("Front_T3_Rotation", DefensePlanner.rotation, world, plan)
+
+	if Settings.get("front.attack") then
+		plan:beginTier("A0")
+		Profiler.run("Front_A0_Capitals", AttackPlanner.capitals, world, plan)
+
+		plan:beginTier("A2")
+		Profiler.run("Front_A2_Kills", AttackPlanner.kills, world, plan)
+
+		plan:beginTier("A3")
+		Profiler.run("Front_A34_Captures", AttackPlanner.captures, world, plan)
+	end
+
+	plan:beginTier("AR")
+	Profiler.run("Front_Review", AttackPlanner.reviewOngoing, world, plan)
+
+	plan:beginTier("T4")
+	Profiler.run("Front_T4_Gaps", DefensePlanner.gaps, world, plan, analysis)
+
+	if kind == "tick" then
+		Profiler.run("Front_T4_Stage", DefensePlanner.stage, world, plan, analysis)
+	end
+
+	SupplyModel.logOurPrediction(world)
+
+	Logger.info("Features.Front.FrontPlanner", "planned", {
+		cycle = world.cycleLabel,
+		kind = kind,
+		summary = plan:summary(),
+		unsafeTiles = #analysis.unsafe,
+		gaps = #analysis.gaps,
+	})
+
+	return plan, analysis
+end
+
+return Tracer.instrument("Features.Front.FrontPlanner", FrontPlanner)
+
+]=]
+
+MODULE_SOURCES["Features/Front/Plan"] = [=[
+--[[
+	Features/Front/Plan
+
+	The front plan of one cycle: the orders each tier produced, the units they used, the tiles they
+	claimed as destinations, the tiles that must stay empty (retreat lanes, spawn tile), the units to
+	halt, and every decision with its chosen and rejected candidates. Tiers run in a fixed order and a
+	later tier can only use what earlier tiers left free (DESIGN §5), which this object enforces.
+]]
+
+local Plan = {}
+Plan.__index = Plan
+
+---@module Utility.Logger
+local Logger = require("Utility/Logger")
+
+---@module Utility.Tracer
+local Tracer = require("Utility/Tracer")
+
+---@module Utility.Formula
+local Formula = require("Utility/Formula")
+
+-- Constants.
+-- States in which one of our units accepts a new order (DESIGN §5.1: Defending units cannot be moved
+-- out, Retreating units are the server's; orders to either were never observed accepted, OQ15).
+local ORDERABLE_STATES = { Idle = true, Moving = true, Waiting = true, Attacking = true }
+-- The front plan's tier order (FrontPlanner), most important first; relief attacks (A1) are planned
+-- inside T1 and share its rank, walk-ins and captures (A3, A4) share one stage.
+local TIER_RANK = { T0 = 1, T1 = 2, A1 = 2, T2 = 3, T3 = 4, A0 = 5, A2 = 6, A3 = 7, A4 = 7, AR = 8, T4 = 9 }
+-- A tier missing from TIER_RANK ranks after every known tier.
+local UNKNOWN_TIER_RANK = math.huge
+
+Plan.TIER_RANK = TIER_RANK
+
+---A new empty plan for a world view.
+---@param world table
+---@param blockedUnits table set of unit ids the plan must not touch (user overrides)
+---@param commitments table unit id -> the order of ours that unit is carrying out (OrderExecutor)
+---@return table
+function Plan.new(world, blockedUnits, commitments)
+	local self = setmetatable({}, Plan)
+
+	self.world = world
+	self.blockedUnits = blockedUnits
+	self.commitments = commitments
+	self.orders = {}
+	self.byUnit = {}
+	self.claims = {}
+	self.vacating = {}
+	self.locks = {}
+	self.halts = {}
+	self.decisionCount = 0
+	self.tierCounts = {}
+	self.currentTier = nil
+	self.currentRank = UNKNOWN_TIER_RANK
+
+	-- A unit walking to a destination under one of our orders already holds that destination.
+	for unitId, commitment in pairs(commitments) do
+		local unit = world.unitsById[unitId]
+		local occupant = world.unitsByTile[commitment.destination]
+		local attacksIt = occupant ~= nil and occupant.owner ~= world.me
+
+		if unit ~= nil and not attacksIt then
+			self.claims[commitment.destination] = unitId
+
+			-- A unit walking away from its tile under our order is vacating it.
+			if unit.tile ~= commitment.destination and (unit.state == "Moving" or unit.state == "Waiting") then
+				self.vacating[unit.tile] = true
+			end
+		end
+	end
+
+	return self
+end
+
+---Mark the tier whose decisions follow (availability depends on it).
+---@param tier string
+function Plan:beginTier(tier)
+	self.currentTier = tier
+	self.currentRank = TIER_RANK[tier] or UNKNOWN_TIER_RANK
+end
+
+---Lock a tile: it must stay empty this cycle.
+---@param tileName string
+---@param reason string
+function Plan:lock(tileName, reason)
+	if self.locks[tileName] == nil then
+		self.locks[tileName] = reason
+	end
+end
+
+---Record that a unit stays where it is for a purpose (no order is sent).
+---@param unit table
+---@param purpose string
+---@param tier string
+---@param reason string
+function Plan:hold(unit, purpose, tier, reason)
+	self.byUnit[unit.id] = { unitId = unit.id, fromTile = unit.tile, purpose = purpose, tier = tier, reason = reason, hold = true }
+	self.tierCounts[tier] = (self.tierCounts[tier] or 0) + 1
+end
+
+---Assign an order to a unit.
+---@param unit table snapshot
+---@param path table array of tile names, the unit's tile first
+---@param purpose string
+---@param tier string
+---@param reason string
+---@param facts table the numbers that decided it
+---@return table order
+function Plan:assign(unit, path, purpose, tier, reason, facts)
+	if self.byUnit[unit.id] ~= nil then
+		return error(string.format("Plan:assign: unit %s is already assigned (%s)", tostring(unit.id), self.byUnit[unit.id].purpose))
+	end
+
+	if path[1] ~= unit.tile then
+		return error(string.format("Plan:assign: path of unit %s starts at %s, unit is on %s", tostring(unit.id), tostring(path[1]), unit.tile))
+	end
+
+	local destination = path[#path]
+	local order = {
+		unitId = unit.id,
+		unitTroop = unit.troopName,
+		fromTile = unit.tile,
+		path = path,
+		destination = destination,
+		purpose = purpose,
+		tier = tier,
+		reason = reason,
+		facts = facts,
+		isAttack = self.world.unitsByTile[destination] ~= nil and self.world.unitsByTile[destination].owner ~= self.world.me,
+	}
+
+	table.insert(self.orders, order)
+	self.byUnit[unit.id] = order
+	self.tierCounts[tier] = (self.tierCounts[tier] or 0) + 1
+
+	if not order.isAttack then
+		self.claims[destination] = unit.id
+		self.vacating[unit.tile] = true
+	end
+
+	return order
+end
+
+---Halt one of our units (Army.HaltTroop), for example an attack that no longer pays.
+---@param unit table
+---@param tier string
+---@param reason string
+---@param facts table
+function Plan:halt(unit, tier, reason, facts)
+	if self.byUnit[unit.id] ~= nil then
+		return error(string.format("Plan:halt: unit %s is already assigned", tostring(unit.id)))
+	end
+
+	local entry = { unitId = unit.id, fromTile = unit.tile, purpose = "halt", tier = tier, reason = reason, facts = facts, halt = true }
+	table.insert(self.halts, entry)
+	self.byUnit[unit.id] = entry
+	self.tierCounts[tier] = (self.tierCounts[tier] or 0) + 1
+end
+
+---Log one decision: what was chosen, what lost, and the fact that decided it.
+---@param tier string
+---@param decisionName string
+---@param ranked table array of { id, score, facts } best first (may be empty when nothing qualified)
+---@param decidingFact string
+function Plan:decide(tier, decisionName, ranked, decidingFact)
+	self.decisionCount += 1
+
+	if #ranked == 0 then
+		Logger.debug("Features.Front.Plan", "noCandidate", { tier = tier, decision = decisionName, reason = decidingFact })
+		return
+	end
+
+	Formula.recordChoice(tier .. "." .. decisionName, ranked, decidingFact)
+end
+
+---Summary for logs and the menu.
+---@return table
+function Plan:summary()
+	local byPurpose = {}
+
+	for _, order in ipairs(self.orders) do
+		byPurpose[order.purpose] = (byPurpose[order.purpose] or 0) + 1
+	end
+
+	local lockCount = 0
+	for _ in pairs(self.locks) do
+		lockCount += 1
+	end
+
+	return {
+		orders = #self.orders,
+		halts = #self.halts,
+		byPurpose = byPurpose,
+		byTier = self.tierCounts,
+		locks = lockCount,
+		decisions = self.decisionCount,
+	}
+end
+
+Tracer.instrument("Features.Front.Plan", Plan)
+
+-- Hot-path methods, installed after instrumentation: the tiers call them for every unit and tile
+-- they consider; the decisions that follow are logged.
+
+---True when a unit is ours, unassigned, not blocked and in an orderable state.
+---@param unit table snapshot
+---@return boolean
+function Plan:isAvailable(unit)
+	if unit.owner ~= self.world.me or self.byUnit[unit.id] ~= nil or self.blockedUnits[unit.id] or ORDERABLE_STATES[unit.state] ~= true then
+		return false
+	end
+
+	-- A member of a server army group is ordered by the army AI, which overrides manual orders
+	-- (fourth live run: two orders sent before the release were never accepted). It becomes ours
+	-- once ArmyControl has released it (armies.releaseInherited).
+	if unit.army ~= nil then
+		return false
+	end
+
+	-- A unit carrying out one of our orders keeps it unless a strictly more important tier needs it
+	-- (re-ordering restarts the step in flight, ground-commands.md §3.2; the first live run lost
+	-- most movement to orders re-planned every cycle). A running attack yields only to the capital.
+	local commitment = self.commitments[unit.id]
+
+	if commitment ~= nil then
+		if unit.state == "Attacking" then
+			return self.currentRank == TIER_RANK.T0
+		end
+
+		return self.currentRank < (TIER_RANK[commitment.tier] or UNKNOWN_TIER_RANK)
+	end
+
+	return true
+end
+
+---True when a unit is ours, untouched by this plan and not blocked (ignores commitments; used by the
+---review of running attacks, which may halt any of them).
+---@param unit table
+---@return boolean
+function Plan:isUnassigned(unit)
+	return unit.owner == self.world.me and self.byUnit[unit.id] == nil and not self.blockedUnits[unit.id]
+end
+
+---Our units still available, in id order.
+---@return table
+function Plan:availableUnits()
+	local units = {}
+
+	for _, unit in ipairs(self.world.ourUnits) do
+		if self:isAvailable(unit) then
+			table.insert(units, unit)
+		end
+	end
+
+	return units
+end
+
+---True when nothing in the plan stops a unit from ending its move on this tile: no live unit that
+---stays, no claim by another order, no lock.
+---@param tileName string
+---@return boolean
+function Plan:isFreeDestination(tileName)
+	if self.claims[tileName] ~= nil or self.locks[tileName] ~= nil then
+		return false
+	end
+
+	local occupant = self.world.unitsByTile[tileName]
+
+	return occupant == nil or self.vacating[tileName] == true
+end
+
+return Plan
+
+]=]
+
+MODULE_SOURCES["Features/Front/RetreatManager"] = [=[
+--[[
+	Features/Front/RetreatManager
+
+	Keeps retreats alive (DESIGN §5.5, user rule U2):
+	- a retreating unit dies if any unit enters its destination first (19/19 and 14/14 recorded), so
+	  the destination of each of our retreating units is locked until it lands;
+	- a defender predicted to break retreats onto one of its free exits (which one is unknown, OQ7),
+	  so every exit of a predicted break is locked: no tier may fill it this cycle.
+	After landing the unit is flagged and at 10 health; the rotation tier moves it out of reach.
+]]
+
+local RetreatManager = {}
+
+---@module Utility.Logger
+local Logger = require("Utility/Logger")
+
+---@module Utility.Tracer
+local Tracer = require("Utility/Tracer")
+
+---@module Features.Front.FrontAnalyzer
+local FrontAnalyzer = require("Features/Front/FrontAnalyzer")
+
+---Lock retreat destinations and the exits of predicted breaks.
+---@param world table
+---@param plan table
+---@param analysis table
+function RetreatManager.protect(world, plan, analysis)
+	local landingLocks = 0
+	local exitLocks = 0
+
+	for _, unit in ipairs(world.ourUnits) do
+		if unit.state == "Retreating" and unit.targetTile ~= nil then
+			plan:lock(unit.targetTile, "lane:" .. unit.tile)
+			landingLocks += 1
+		end
+	end
+
+	for _, entry in ipairs(analysis.unsafe) do
+		local dies = FrontAnalyzer.diesWhenBeaten(world, plan, entry.unit)
+
+		if not dies then
+			for _, exitName in ipairs(FrontAnalyzer.exits(world, plan, entry.unit)) do
+				plan:lock(exitName, "lane:" .. entry.tile)
+				exitLocks += 1
+			end
+		end
+	end
+
+	Logger.debug("Features.Front.RetreatManager", "locked", { landingLocks = landingLocks, exitLocks = exitLocks })
+end
+
+return Tracer.instrument("Features.Front.RetreatManager", RetreatManager)
+
+]=]
+
+MODULE_SOURCES["Features/Front/Tactics"] = [=[
+--[[
+	Features/Front/Tactics
+
+	Building blocks shared by the defence and attack tiers:
+	- plan-aware path searches (tiles claimed, locked or still occupied are not passed through);
+	- the earliest arrival of any available unit at a tile;
+	- the smallest stack of adjacent units that beats a defender (stack ratio >= 1 and no tie, the
+	  formula's own break-even, DESIGN §5.4; recorded: ratio >= 1 beat the defender 91-97 %);
+	- whether an attacker is still safe on its tile after the fight it would win.
+]]
+
+local Tactics = {}
+
+---@module Utility.Tracer
+local Tracer = require("Utility/Tracer")
+
+---@module Game.GameModules
+local GameModules = require("Game/GameModules")
+
+---@module Game.Ownership
+local Ownership = require("Game/Ownership")
+
+---@module Game.MapGraph
+local MapGraph = require("Game/MapGraph")
+
+---@module Features.Combat.CombatModel
+local CombatModel = require("Features/Combat/CombatModel")
+
+---@module Features.Movement.Pathing
+local Pathing = require("Features/Movement/Pathing")
+
+---@module Features.Front.WorldView
+local WorldView = require("Features/Front/WorldView")
+
+---True when our unit on originTile may attack a unit on targetTile (DiplomacyCommon.CanAttackFromCountryTile,
+---T3): from a friendly country's tile, that country must be at war with the target's owner.
+---@param world table
+---@param originTile string
+---@param targetOwner string
+---@return boolean
+function Tactics.mayAttackFrom(world, originTile, targetOwner)
+	local originOwner = world.tileOwner[originTile]
+
+	if originOwner == nil or originOwner == world.me then
+		return true
+	end
+
+	return GameModules.get("DiplomacyCommon").CanAttackFromCountryTile(world.meInstance, originOwner, targetOwner)
+end
+
+Tracer.instrument("Features.Front.Tactics", Tactics)
+
+-- Hot path, installed after instrumentation: called for every candidate unit and target; callers
+-- log the decisions.
+
+---Plan-aware search for one of our units.
+---@param world table
+---@param plan table
+---@param unit table
+---@param maxSeconds number?
+---@return table search result (Pathing.search)
+function Tactics.search(world, plan, unit, maxSeconds)
+	local blocked = {}
+
+	for tileName in pairs(plan.locks) do
+		blocked[tileName] = true
+	end
+
+	for tileName, claimant in pairs(plan.claims) do
+		if claimant ~= unit.id then
+			blocked[tileName] = true
+		end
+	end
+
+	return Pathing.search(world.paths, unit, { maxSeconds = maxSeconds, blocked = blocked })
+end
+
+---The available unit that reaches a goal first, with its path and time. The goal must be free for
+---the plan (or hold the enemy the move attacks).
+---@param world table
+---@param plan table
+---@param units table candidate snapshots
+---@param goalTile string
+---@param maxSeconds number?
+---@return table? { unit, path, seconds }, table ranked candidates for the decision log
+function Tactics.earliestArrival(world, plan, units, goalTile, maxSeconds)
+	local ranked = {}
+	local goalPosition = MapGraph.tiles[goalTile].position
+
+	-- Branch and bound: candidates in order of their lower bound (straight distance / fastest speed);
+	-- once a lower bound exceeds the best arrival found, no later candidate can win.
+	local ordered = {}
+	for _, unit in ipairs(units) do
+		if unit.tile ~= goalTile then
+			local straight = (MapGraph.tiles[unit.tile].position - goalPosition).Magnitude
+			table.insert(ordered, { unit = unit, lowerBound = straight / Pathing.fastestSpeed(world.paths, unit) })
+		end
+	end
+
+	table.sort(ordered, function(first, second)
+		if first.lowerBound ~= second.lowerBound then
+			return first.lowerBound < second.lowerBound
+		end
+
+		return first.unit.id < second.unit.id
+	end)
+
+	local bestSeconds = maxSeconds or math.huge
+	local skipped = 0
+
+	for _, candidate in ipairs(ordered) do
+		if candidate.lowerBound > bestSeconds then
+			skipped += 1
+		else
+			local unit = candidate.unit
+			local result = Tactics.search(world, plan, unit, bestSeconds)
+			local seconds = result.times[goalTile]
+
+			if seconds ~= nil then
+				local path = Pathing.pathTo(result, goalTile)
+
+				if path ~= nil then
+					table.insert(ranked, { id = unit.id, score = seconds, facts = { tile = unit.tile, troop = unit.troopName, hops = #path - 1, lowerBound = candidate.lowerBound }, unit = unit, path = path })
+
+					if seconds < bestSeconds then
+						bestSeconds = seconds
+					end
+				end
+			end
+		end
+	end
+
+	if skipped > 0 then
+		table.insert(ranked, { id = "boundSkipped", score = math.huge, facts = { candidates = skipped, reason = "lower bound above the best arrival" } })
+	end
+
+	table.sort(ranked, function(first, second)
+		if first.score ~= second.score then
+			return first.score < second.score
+		end
+
+		return first.id < second.id
+	end)
+
+	local best = ranked[1]
+
+	if best == nil or best.unit == nil then
+		return nil, ranked
+	end
+
+	return { unit = best.unit, path = best.path, seconds = best.score }, ranked
+end
+
+---Our units and allied units already attacking a tile (they stay in any stack we add to).
+---@param world table
+---@param targetTile string
+---@return table array of { unit, fromTile }
+function Tactics.existingAttackers(world, targetTile)
+	local attackers = {}
+	local friends = world.friends
+
+	for _, neighbourName in ipairs(MapGraph.tiles[targetTile].landNeighbours) do
+		local unit = world.unitsByTile[neighbourName]
+
+		if unit ~= nil and friends[unit.owner] and unit.state == "Attacking" and unit.targetTile == targetTile then
+			table.insert(attackers, { unit = unit, fromTile = neighbourName, existing = true })
+		end
+	end
+
+	return attackers
+end
+
+---Smallest stack of candidate units that beats the defender on targetTile (together with the units
+---already attacking it). Candidates are added in order of what each would deliver alone.
+---@param world table
+---@param plan table
+---@param targetTile string
+---@param candidates table array of our available units adjacent to targetTile
+---@return table? { attackers = new entries, all = every entry, result = engagement }, table evaluation facts
+function Tactics.winningStack(world, plan, targetTile, candidates)
+	local defender = world.unitsByTile[targetTile]
+
+	if defender == nil then
+		return nil, { reason = "no defender" }
+	end
+
+	local existing = Tactics.existingAttackers(world, targetTile)
+	local scored = {}
+
+	for _, unit in ipairs(candidates) do
+		if unit.tile ~= targetTile and Tactics.mayAttackFromHot(world, unit.tile, defender.owner) then
+			local alone = CombatModel.engage(world.combat, { { unit = unit, fromTile = unit.tile } }, defender, targetTile, "attacker")
+			table.insert(scored, { unit = unit, alone = alone.ratio })
+		end
+	end
+
+	table.sort(scored, function(first, second)
+		if first.alone ~= second.alone then
+			return first.alone > second.alone
+		end
+
+		return first.unit.id < second.unit.id
+	end)
+
+	local entries = table.clone(existing)
+	local added = {}
+	local lastResult = nil
+
+	if #entries > 0 then
+		lastResult = CombatModel.engage(world.combat, entries, defender, targetTile, "attacker")
+
+		if lastResult.breaks and not lastResult.tie then
+			return { attackers = added, all = entries, result = lastResult }, { existing = #existing, ratio = lastResult.ratio }
+		end
+	end
+
+	for _, entry in ipairs(scored) do
+		local newEntry = { unit = entry.unit, fromTile = entry.unit.tile }
+		table.insert(entries, newEntry)
+		table.insert(added, newEntry)
+
+		lastResult = CombatModel.engage(world.combat, entries, defender, targetTile, "attacker")
+
+		if lastResult.breaks and not lastResult.tie then
+			return { attackers = added, all = entries, result = lastResult }, { existing = #existing, added = #added, ratio = lastResult.ratio }
+		end
+	end
+
+	return nil, {
+		existing = #existing,
+		candidates = #scored,
+		bestRatio = lastResult and lastResult.ratio or 0,
+		tie = lastResult and lastResult.tie or false,
+	}
+end
+
+---Hot twin of Tactics.mayAttackFrom.
+---@param world table
+---@param originTile string
+---@param targetOwner string
+---@return boolean
+function Tactics.mayAttackFromHot(world, originTile, targetOwner)
+	local originOwner = world.tileOwner[originTile]
+
+	if originOwner == nil or originOwner == world.me then
+		return true
+	end
+
+	return GameModules.get("DiplomacyCommon").CanAttackFromCountryTile(world.meInstance, originOwner, targetOwner)
+end
+
+---Whether an attacker is still safe on its tile after the fight: the enemy units next to it (other
+---than the beaten defender) cannot beat it at its predicted health.
+---@param world table
+---@param attackerEntry table { unit, fromTile }
+---@param predictedHealth number
+---@param beatenTile string
+---@return boolean, table facts
+function Tactics.safeAfterFight(world, attackerEntry, predictedHealth, beatenTile)
+	local weakened = CombatModel.placedOn(attackerEntry.unit, attackerEntry.fromTile)
+	weakened.health = predictedHealth
+
+	local attackers = {}
+	for _, entry in ipairs(CombatModel.potentialAttackers(world, attackerEntry.fromTile, world.enemies)) do
+		if entry.fromTile ~= beatenTile then
+			table.insert(attackers, entry)
+		end
+	end
+
+	if #attackers == 0 then
+		return true, { tile = attackerEntry.fromTile, threats = 0 }
+	end
+
+	local threat = CombatModel.engage(world.combat, attackers, weakened, attackerEntry.fromTile, "defender")
+
+	return not threat.breaks, { tile = attackerEntry.fromTile, threats = #attackers, ratio = threat.ratio, predictedHealth = predictedHealth }
+end
+
+---True when an enemy unit stands next to a tile.
+---@param world table
+---@param tileName string
+---@return boolean
+local function touchesEnemy(world, tileName)
+	for _, neighbourName in ipairs(MapGraph.tiles[tileName].landNeighbours) do
+		local occupant = world.unitsByTile[neighbourName]
+
+		if occupant ~= nil and world.enemies[occupant.owner] then
+			return true
+		end
+	end
+
+	return false
+end
+
+---Fewest-hop walk from a unit's tile over tiles it may pass (own and allowed owners, empty, not
+---claimed or locked) to the first tile that satisfies a predicate. Used for rest and lane moves,
+---which are not races, so the hop-shortest path is enough (T1); races use earliestArrival. With
+---avoidEnemyContact, the walk never passes a tile next to an enemy unit: a moving unit that is
+---attacked stops and defends where it stands (first live run: a flagged tank at 22 health was sent
+---to rest along its front line).
+---@param world table
+---@param plan table
+---@param unit table
+---@param accept function(tileName) -> boolean
+---@param avoidEnemyContact boolean?
+---@return table? path from the unit's tile to the accepted tile
+function Tactics.nearestTile(world, plan, unit, accept, avoidEnemyContact)
+	local allowed = world.paths.movement[unit.owner]
+
+	if allowed == nil then
+		allowed = Ownership.movementCountries(unit.owner)
+		world.paths.movement[unit.owner] = allowed
+	end
+
+	local previous = { [unit.tile] = false }
+	local queue = { unit.tile }
+	local head = 1
+
+	while head <= #queue do
+		local current = queue[head]
+		head += 1
+
+		for _, neighbourName in ipairs(MapGraph.tiles[current].landNeighbours) do
+			if previous[neighbourName] == nil then
+				local owner = world.tileOwner[neighbourName]
+				local passable = owner ~= nil
+					and allowed[owner]
+					and world.unitsByTile[neighbourName] == nil
+					and plan.claims[neighbourName] == nil
+					and plan.locks[neighbourName] == nil
+					and not (avoidEnemyContact and touchesEnemy(world, neighbourName))
+
+				if passable then
+					previous[neighbourName] = current
+
+					if accept(neighbourName) then
+						local reversed = { neighbourName }
+						local step = current
+
+						while step ~= false and step ~= nil do
+							table.insert(reversed, step)
+							step = previous[step]
+						end
+
+						local path = {}
+						for index = #reversed, 1, -1 do
+							table.insert(path, reversed[index])
+						end
+
+						return path
+					end
+
+					table.insert(queue, neighbourName)
+				end
+			end
+		end
+	end
+
+	return nil
+end
+
+---Cut a path to the client's limit (fewer than 100 tiles, PlayerControls.lua:691); the unit walks the
+---first part now and the rest in a later cycle.
+---@param path table
+---@return table
+function Tactics.truncatePath(path)
+	if #path <= Pathing.MAX_PATH_TILES then
+		return path
+	end
+
+	local cut = {}
+	for index = 1, Pathing.MAX_PATH_TILES do
+		cut[index] = path[index]
+	end
+
+	return cut
+end
+
+---Our available units standing next to a tile.
+---@param world table
+---@param plan table
+---@param tileName string
+---@return table
+function Tactics.availableNeighbours(world, plan, tileName)
+	local units = {}
+
+	for _, neighbourName in ipairs(MapGraph.tiles[tileName].landNeighbours) do
+		local unit = world.unitsByTile[neighbourName]
+
+		if unit ~= nil and plan:isAvailable(unit) then
+			table.insert(units, unit)
+		end
+	end
+
+	return units
+end
+
+---True when a tile's owner is at war with us (its units and empty tiles are fair targets).
+---@param world table
+---@param tileName string
+---@return boolean
+function Tactics.isEnemyTile(world, tileName)
+	local owner = world.tileOwner[tileName]
+	return owner ~= nil and world.enemies[owner] == true
+end
+
+---Friends of a unit's country (cached in the world view).
+---@param world table
+---@param countryName string
+---@return table
+function Tactics.friendsOf(world, countryName)
+	return WorldView.friendsOf(world, countryName)
+end
+
+---True when a country exists and a server AI controls it.
+---@param countryName string
+---@return boolean
+function Tactics.isAI(countryName)
+	return Ownership.isAI(countryName)
+end
+
+return Tactics
+
+]=]
+
+MODULE_SOURCES["Features/Front/WorldView"] = [=[
+--[[
+	Features/Front/WorldView
+
+	One planning cycle's view of the world. A cycle never yields, and replication applies between
+	frames, so reading the live game once at the start of a cycle gives a consistent picture: every
+	unit snapshot, every relation set and every capital come from the same frame. The view also
+	carries the per-cycle caches of the combat, path and supply models, so no cached value outlives
+	the cycle that read it.
+]]
+
+local WorldView = {}
+
+---@module Utility.Logger
+local Logger = require("Utility/Logger")
+
+---@module Utility.Tracer
+local Tracer = require("Utility/Tracer")
+
+---@module Game.Ownership
+local Ownership = require("Game/Ownership")
+
+---@module Game.Units
+local Units = require("Game/Units")
+
+---@module Features.Combat.CombatModel
+local CombatModel = require("Features/Combat/CombatModel")
+
+---@module Features.Movement.Pathing
+local Pathing = require("Features/Movement/Pathing")
+
+-- Constants.
+local DEAD_STATE = "Dead"
+
+---Build the view for our country.
+---@param ourCountry Instance
+---@param cycleLabel string
+---@return table
+function WorldView.build(ourCountry, cycleLabel)
+	local me = ourCountry.Name
+
+	local world = {
+		cycleLabel = cycleLabel,
+		me = me,
+		meInstance = ourCountry,
+		serverTime = workspace:GetServerTimeNow(),
+		tileOwner = Ownership.tileOwner,
+		ourTiles = Ownership.countryTiles[me] or {},
+		enemies = Ownership.enemiesOf(me),
+		friends = Ownership.friendsOf(me),
+		unitsByTile = {},
+		unitsById = {},
+		unitsOf = {},
+		ourUnits = {},
+		enemyUnits = {},
+		enemyCapitals = {},
+		supplyCache = {},
+		friendCache = {},
+		enemyCache = {},
+		duplicateTiles = {},
+	}
+
+	for record in pairs(Units.records) do
+		if not record.superseded and record.model.Parent ~= nil then
+			local unit = Units.snapshotNow(record)
+
+			if unit.state ~= DEAD_STATE then
+				local existing = world.unitsByTile[unit.tile]
+
+				-- Two live Models on one tile exist only for the ~1 ms of a replacement; keep the newer id.
+				if existing ~= nil then
+					table.insert(world.duplicateTiles, { tile = unit.tile, ids = { existing.id, unit.id } })
+				end
+
+				if existing == nil or existing.id < unit.id then
+					world.unitsByTile[unit.tile] = unit
+				end
+
+				world.unitsById[unit.id] = unit
+
+				local owned = world.unitsOf[unit.owner or "?"]
+				if owned == nil then
+					owned = {}
+					world.unitsOf[unit.owner or "?"] = owned
+				end
+				table.insert(owned, unit)
+
+				if unit.owner == me then
+					table.insert(world.ourUnits, unit)
+				elseif unit.owner ~= nil and world.enemies[unit.owner] then
+					table.insert(world.enemyUnits, unit)
+				end
+			end
+		end
+	end
+
+	local sortById = function(first, second)
+		return first.id < second.id
+	end
+	table.sort(world.ourUnits, sortById)
+	table.sort(world.enemyUnits, sortById)
+
+	local capitalTile, capitalReason = Ownership.capitalTile(me)
+	world.capitalTile = capitalTile
+	world.capitalReason = capitalReason
+
+	for enemyName in pairs(world.enemies) do
+		local enemyCapital, enemyReason = Ownership.capitalTile(enemyName)
+		world.enemyCapitals[enemyName] = enemyCapital
+
+		if enemyCapital == nil then
+			Logger.warn("Features.Front.WorldView", "enemyCapitalUnknown", { enemy = enemyName, reason = enemyReason })
+		end
+	end
+
+	world.combat = CombatModel.newContext(world)
+	world.paths = Pathing.newContext(world)
+
+	if #world.duplicateTiles > 0 then
+		Logger.debug("Features.Front.WorldView", "replacementOverlap", { tiles = world.duplicateTiles })
+	end
+
+	Logger.debug("Features.Front.WorldView", "built", {
+		cycle = cycleLabel,
+		me = me,
+		enemies = world.enemies,
+		ourUnits = #world.ourUnits,
+		enemyUnits = #world.enemyUnits,
+		capitalTile = capitalTile,
+		enemyCapitals = world.enemyCapitals,
+	})
+
+	return world
+end
+
+Tracer.instrument("Features.Front.WorldView", WorldView)
+
+-- Hot-path helpers (cached per view).
+
+---Countries friendly to a country, cached in the view.
+---@param world table
+---@param countryName string
+---@return table set
+function WorldView.friendsOf(world, countryName)
+	local friends = world.friendCache[countryName]
+
+	if friends == nil then
+		friends = Ownership.friendsOf(countryName)
+		world.friendCache[countryName] = friends
+	end
+
+	return friends
+end
+
+---Countries at war with a country, cached in the view.
+---@param world table
+---@param countryName string
+---@return table set
+function WorldView.enemiesOf(world, countryName)
+	local enemies = world.enemyCache[countryName]
+
+	if enemies == nil then
+		enemies = Ownership.enemiesOf(countryName)
+		world.enemyCache[countryName] = enemies
+	end
+
+	return enemies
+end
+
+return WorldView
+
+]=]
+
